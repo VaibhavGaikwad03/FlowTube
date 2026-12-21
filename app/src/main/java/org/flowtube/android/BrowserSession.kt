@@ -48,6 +48,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     var miniplayerPreview by mutableStateOf<Bitmap?>(null)
         private set
     var capturePlayerPreview: ((RectF) -> GeckoResult<Bitmap>?)? = null
+    var launchSharesheet: ((text: String, title: String?) -> Boolean)? = null
 
     val session: GeckoSession?
         get() = currentPage?.session
@@ -228,6 +229,21 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 },
                 "youtubeControls",
             )
+        }
+        newSession.promptDelegate = object : GeckoSession.PromptDelegate {
+            override fun onSharePrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.SharePrompt,
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                if (currentPage !== page) return GeckoResult.fromValue(prompt.dismiss())
+
+                val text = listOfNotNull(prompt.text, prompt.uri).filter(String::isNotBlank)
+                    .distinct().joinToString("\n")
+                val launched = launchSharesheet?.invoke(text, prompt.title) == true
+                val result = if (launched) GeckoSession.PromptDelegate.SharePrompt.Result.SUCCESS
+                else GeckoSession.PromptDelegate.SharePrompt.Result.FAILURE
+                return GeckoResult.fromValue(prompt.confirm(result))
+            }
         }
         newSession.permissionDelegate = object : GeckoSession.PermissionDelegate {
             override fun onContentPermissionRequest(

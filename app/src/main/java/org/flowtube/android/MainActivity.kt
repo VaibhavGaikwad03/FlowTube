@@ -128,6 +128,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         browser = ViewModelProvider(this)[BrowserSession::class.java]
         browser.capturePlayerPreview = ::capturePlayerPreview
+        browser.launchSharesheet = ::launchSharesheet
         settingsOpen = savedInstanceState?.getBoolean(STATE_SETTINGS) ?: (intent.action == SETTINGS_ACTION)
         if (supportsPictureInPicture) {
             ContextCompat.registerReceiver(
@@ -311,6 +312,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (supportsPictureInPicture) unregisterReceiver(pipControls)
         browser.capturePlayerPreview = null
+        browser.launchSharesheet = null
         super.onDestroy()
     }
 
@@ -373,6 +375,22 @@ class MainActivity : ComponentActivity() {
         val video = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let(YouTubeVideo::fromSharedText)
         if (video == null) Toast.makeText(this, "Share a YouTube video link to FlowTube", Toast.LENGTH_SHORT).show()
         return video
+    }
+
+    private fun launchSharesheet(text: String, title: String?): Boolean {
+        if (text.isBlank() || settingsOpen || inPictureInPicture ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) return false
+
+        val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+        if (!title.isNullOrBlank()) share.putExtra(Intent.EXTRA_SUBJECT, title)
+        val chooser = Intent.createChooser(share, null).addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+        return try {
+            startActivity(chooser)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
     }
 
     private fun openYouTubeLinkSettings() {
