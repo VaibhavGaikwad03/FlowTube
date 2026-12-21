@@ -29,6 +29,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,9 +43,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,12 +63,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -132,6 +135,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val fullscreen = browser.fullscreen
             val landscapeFullscreen = fullscreen && browser.fullscreenVideoIsLandscape
+            val startupLoading = browser.startupLoading && browser.error == null && !inPictureInPicture
+            val darkTheme = isSystemInDarkTheme()
             val autoEnter = browser.canStartPictureInPicture && !settingsOpen
             val pictureInPictureRatio = browser.pictureInPicture?.aspectRatio ?: Rational(16, 9)
             val playing = browser.playbackPlaying
@@ -148,9 +153,11 @@ class MainActivity : ComponentActivity() {
                     ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
             }
-            LaunchedEffect(fullscreen) {
+            LaunchedEffect(fullscreen, startupLoading, darkTheme) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 val bars = WindowInsetsCompat.Type.systemBars()
+                controller.isAppearanceLightStatusBars = !startupLoading && !darkTheme
+                controller.isAppearanceLightNavigationBars = !startupLoading && !darkTheme
                 if (fullscreen) {
                     controller.systemBarsBehavior =
                         WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -162,15 +169,18 @@ class MainActivity : ComponentActivity() {
             val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
             val minimizeOnBack = portrait && browser.canMinimize
             BackHandler(
-                enabled = !inPictureInPicture &&
+                enabled = !startupLoading && !inPictureInPicture &&
                     (fullscreen || browser.canGoBack || browser.miniplayerOpen || minimizeOnBack),
             ) {
                 browser.navigateBack(allowMiniplayer = portrait)
             }
 
-            val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+            val colors = if (darkTheme) darkColorScheme() else lightColorScheme()
             MaterialTheme(colorScheme = colors) {
-                Surface(modifier = Modifier.fillMaxSize()) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = if (startupLoading) Color.Black else MaterialTheme.colorScheme.surface,
+                ) {
                     val bounds = Modifier.fillMaxSize()
                     val playback = browser.pictureInPicture
                     Box(if (fullscreen || inPictureInPicture) bounds else bounds.safeDrawingPadding()) {
@@ -180,22 +190,17 @@ class MainActivity : ComponentActivity() {
                             }
                         } else {
                             val openSession = browser.session
+                            val error = browser.error
                             if (openSession != null) {
                                 GeckoContent(openSession, bounds, viewId = browserViewId)
-                            } else {
+                            } else if (error != null) {
                                 Column(
                                     modifier = bounds,
                                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
-                                    val error = browser.error
-                                    if (error != null) {
-                                        Text(error)
-                                        Button(onClick = browser::retry) { Text("Retry") }
-                                    } else {
-                                        CircularProgressIndicator()
-                                        Text("Starting uBlock Origin")
-                                    }
+                                    Text(error)
+                                    Button(onClick = browser::retry) { Text("Retry") }
                                 }
                             }
                             if (browser.miniplayerOpen) {
@@ -204,6 +209,7 @@ class MainActivity : ComponentActivity() {
                                     Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 60.dp),
                                 )
                             }
+                            if (startupLoading) StartupLoadingScreen(bounds)
                         }
                     }
                 }
@@ -382,6 +388,33 @@ class MainActivity : ComponentActivity() {
             )
             .build()
         shortcuts.addDynamicShortcuts(listOf(shortcut))
+    }
+}
+
+@Composable
+private fun StartupLoadingScreen(modifier: Modifier) {
+    Column(
+        modifier = modifier.background(Color.Black).pointerInput(Unit) { detectTapGestures { } },
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.flowtube_logo),
+            contentDescription = null,
+            modifier = Modifier.size(200.dp),
+        )
+        LinearProgressIndicator(
+            modifier = Modifier.width(144.dp),
+            color = Color(0xFF00E5FF),
+            trackColor = Color(0xFF163238),
+        )
+        Text(
+            text = "One moment. We’re pretending to hurry.",
+            modifier = Modifier.padding(start = 24.dp, top = 12.dp, end = 24.dp),
+            color = Color.White,
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

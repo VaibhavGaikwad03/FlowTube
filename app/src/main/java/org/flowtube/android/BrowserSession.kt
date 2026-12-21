@@ -59,6 +59,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = playbackPage?.let { isVideoPage(it.url) && it.controlsPort != null } == true
     var error by mutableStateOf<String?>(null)
         private set
+    var startupLoading by mutableStateOf(true)
+        private set
     var fullscreen by mutableStateOf(false)
         private set
     var fullscreenVideoIsLandscape by mutableStateOf(false)
@@ -97,6 +99,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     fun start(initialTestPage: String?, restoredVideoId: String?, sharedVideo: YouTubeVideo? = null) {
         if (starting || session != null || cleared) return
         starting = true
+        startupLoading = true
         error = null
         testPage = initialTestPage
         privateControl = initialTestPage == "control"
@@ -252,6 +255,19 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
             override fun onKill(session: GeckoSession) {
                 handleContentExit(session, "Gecko content process was killed")
+            }
+        }
+        newSession.progressDelegate = object : GeckoSession.ProgressDelegate {
+            private var startedPageLoad = false
+
+            override fun onPageStart(session: GeckoSession, url: String) {
+                startedPageLoad = url != "about:blank"
+            }
+
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (startupLoading && currentPage === page && startedPageLoad) {
+                    startupLoading = false
+                }
             }
         }
         newSession.mediaSessionDelegate = object : MediaSession.Delegate {
