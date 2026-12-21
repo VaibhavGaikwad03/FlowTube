@@ -7,14 +7,14 @@
 <p align="center">An open-source Android app for watching YouTube with built-in ad blocking.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/VaibhavGaikwad03/FlowTube/releases/download/v0.4.0-preview.1/FlowTube-0.4.0-arm64-v8a.apk">Download for Android</a></strong>
+  <strong><a href="https://github.com/VaibhavGaikwad03/FlowTube/releases/download/v0.4.0-preview.2/FlowTube-0.4.0-preview.2-arm64-v8a.apk">Download for Android</a></strong>
   · <a href="https://github.com/VaibhavGaikwad03/FlowTube/releases">Releases</a>
   · <a href="#build-from-source">Build from source</a>
 </p>
 
 ## Get FlowTube
 
-The **v0.4.0 preview** runs on ARM64 phones with Android 8.0 or later. Download the APK, open it, and follow Android's install prompts. This preview uses a development signing key. Android updates must use the same signing identity. [Release notes](https://github.com/VaibhavGaikwad03/FlowTube/releases/tag/v0.4.0-preview.1) · [Android signing guide](https://developer.android.com/studio/publish/app-signing)
+The **v0.4.0-preview.2** release runs on ARM64 phones with Android 8.0 or later. Download the APK, open it, and follow Android's install prompts. This preview uses a development signing key. Android updates must use the same signing identity. [Release notes](https://github.com/VaibhavGaikwad03/FlowTube/releases/tag/v0.4.0-preview.2) · [Android signing guide](https://developer.android.com/studio/publish/app-signing)
 
 ## What you can do
 
@@ -22,13 +22,14 @@ The **v0.4.0 preview** runs on ARM64 phones with Android 8.0 or later. Download 
 - **Keep watching while you browse.** Press Back or swipe down on an inline long video to open the miniplayer. Tap it to expand or use its playback controls. Vertical swipes in Shorts move between reels.
 - **Watch over other apps.** Press Home during playback to open Android picture-in-picture on supported devices. Tap the floating player for playback controls and, when available, previous and next video controls.
 - **Open links directly.** Use **Share → FlowTube** for YouTube videos, Shorts, and live streams. Shared timestamps carry over to playback.
+- **Share videos and Shorts.** Tap **Share** in FlowTube to open the Android share sheet with the video link.
 - **Go fullscreen.** Wide videos switch to landscape in fullscreen. Press Back to return to your previous orientation.
 
 Long-press the FlowTube launcher icon and choose **Settings → Filter lists** to manage uBlock Origin. To try signing in, open **You → Sign in** in the embedded site. Google can restrict sign-in inside embedded browsers. [Google OAuth policies](https://developers.google.com/identity/protocols/oauth2/policies)
 
 ### YouTube link picker
 
-In current source builds, open **FlowTube Settings → YouTube link settings**, turn on **Open supported links**, and add the YouTube domains you use. If Android shows **Opens in YouTube** next to a domain, turn off **Open supported links** under **Android Settings → Apps → YouTube → Open by default**, then add that domain in FlowTube. Android will route those video links to a picker that offers FlowTube and available apps. [How Android handles web links](https://developer.android.com/training/app-links/verify-applinks#allow-user-choose-app)
+Open **FlowTube Settings → YouTube link settings**, turn on **Open supported links**, and add the YouTube domains you use. If Android shows **Opens in YouTube** next to a domain, turn off **Open supported links** under **Android Settings → Apps → YouTube → Open by default**, then add that domain in FlowTube. Android will route those video links to a picker that offers FlowTube and available apps. [How Android handles web links](https://developer.android.com/training/app-links/verify-applinks#allow-user-choose-app)
 
 ## Privacy
 
