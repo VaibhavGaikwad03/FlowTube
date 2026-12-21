@@ -3,17 +3,24 @@ package org.flowtube.android
 import android.app.Application
 import android.net.Uri
 import android.util.Log
+import android.util.Rational
+import android.widget.Toast
+import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import org.mozilla.geckoview.ExperimentalGeckoViewApi
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.MediaSession
+import org.mozilla.geckoview.PictureInPictureController
 import org.mozilla.geckoview.WebExtension
 
 private const val YOUTUBE = "https://m.youtube.com"
 private val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
 
+@OptIn(ExperimentalGeckoViewApi::class)
 internal class BrowserSession(application: Application) : AndroidViewModel(application) {
     private val flowTube = application as FlowTubeApplication
     private var blocker by mutableStateOf<WebExtension?>(null)
@@ -21,6 +28,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private var cleared = false
     private var testPage: String? = null
     private var privateControl = false
+    private var playingMedia by mutableStateOf<MediaSession?>(null)
+    private var videoAspectRatio = Rational(16, 9)
+    private var pendingPictureInPicture: ((String) -> Unit)? = null
 
     var session by mutableStateOf<GeckoSession?>(null)
         private set
@@ -43,6 +53,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     val canOpenFilterLists: Boolean
         get() = session != null && !privateControl && filterListsUrl() != null
+
+    val canStartPictureInPicture: Boolean
+        get() = fullscreen && playingMedia != null && !privateControl
 
     fun start(initialTestPage: String?, restoredVideoId: String?) {
         if (starting || session != null || cleared) return
@@ -84,6 +97,44 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 handleContentExit(session, "Gecko content process was killed")
             }
         }
+        newSession.mediaSessionDelegate = object : MediaSession.Delegate {
+            override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
+                if (session === this@BrowserSession.session) playingMedia = mediaSession
+            }
+
+            override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
+                if (session === this@BrowserSession.session && playingMedia === mediaSession) playingMedia = null
+            }
+
+            override fun onStop(session: GeckoSession, mediaSession: MediaSession) = onPause(session, mediaSession)
+
+            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) = onPause(session, mediaSession)
+
+            override fun onFullscreen(
+                session: GeckoSession,
+                mediaSession: MediaSession,
+                enabled: Boolean,
+                metadata: MediaSession.ElementMetadata?,
+            ) {
+                if (session !== this@BrowserSession.session) return
+                videoAspectRatio = Rational(16, 9)
+                if (enabled && metadata != null && metadata.width > 0 && metadata.height > 0) {
+                    val ratio = Rational(metadata.width.toInt(), metadata.height.toInt())
+                    if (ratio.toFloat() in (1f / 2.39f)..2.39f) videoAspectRatio = ratio
+                }
+            }
+        }
+        newSession.setPictureInPictureDelegate(object : PictureInPictureController.SessionPictureInPicture.Delegate {
+            override fun onEnterPictureInPicture(session: GeckoSession, placementToken: String) {
+                if (session === this@BrowserSession.session && placementToken.isNotEmpty()) {
+                    pendingPictureInPicture?.invoke(placementToken)
+                }
+            }
+
+            override fun onExitPictureInPicture(session: GeckoSession) {
+                flowTube.pictureInPicture?.takeIf { it.source === session }?.close(pauseSource = false)
+            }
+        })
         newSession.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
                 if (session === this@BrowserSession.session) this@BrowserSession.canGoBack = canGoBack
@@ -115,6 +166,40 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     fun retry() {
         start(testPage, videoId)
+    }
+
+    fun startPictureInPicture(openWindow: () -> Unit) {
+        val source = session ?: return
+        val media = playingMedia ?: return
+        if (!canStartPictureInPicture || pendingPictureInPicture != null || flowTube.pictureInPicture != null) return
+
+        var requestedPlayback: PictureInPicturePlayback? = null
+        val acceptToken: (String) -> Unit = { token ->
+            pendingPictureInPicture = null
+            val playback = PictureInPicturePlayback(flowTube, source, media, token, videoAspectRatio)
+            requestedPlayback = playback
+            flowTube.pictureInPicture = playback
+            openWindow()
+        }
+        pendingPictureInPicture = acceptToken
+        fun onRequestFinished() {
+            if (pendingPictureInPicture !== acceptToken) return
+            pendingPictureInPicture = null
+            Toast.makeText(flowTube, "Picture-in-picture is unavailable for this video", Toast.LENGTH_SHORT).show()
+        }
+        source.sessionPictureInPicture.request().accept(
+            { onRequestFinished() },
+            {
+                requestedPlayback?.close(pauseSource = false)
+                onRequestFinished()
+            },
+        )
+    }
+
+    fun cancelPendingPictureInPicture() {
+        if (pendingPictureInPicture == null) return
+        pendingPictureInPicture = null
+        session?.sessionPictureInPicture?.exit()
     }
 
     fun navigateBack() {
@@ -152,6 +237,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private fun handleContentExit(deadSession: GeckoSession, reason: String) {
         if (deadSession !== session) return
         Log.w(LOG_TAG, reason)
+        cancelPendingPictureInPicture()
+        flowTube.pictureInPicture?.takeIf { it.source === deadSession }?.close(pauseSource = false)
+        playingMedia = null
         session = null
         fullscreen = false
         canGoBack = false
@@ -161,7 +249,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     override fun onCleared() {
         cleared = true
+        cancelPendingPictureInPicture()
         val oldSession = session
+        flowTube.pictureInPicture?.takeIf { it.source === oldSession }?.close(pauseSource = false)
         session = null
         if (oldSession?.isOpen == true) oldSession.close()
     }

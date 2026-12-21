@@ -18,6 +18,7 @@ On macOS or Linux, use `sh ./gradlew` with the same tasks. The debug build targe
 ## Use FlowTube
 
 - Tap the fullscreen button in the YouTube player and rotate the phone if desired. Android Back exits fullscreen first, then follows the page history.
+- While a video is playing fullscreen, tap **Picture-in-picture** at the top of FlowTube. Tap the floating player to reveal Android's expand and close controls. Expand returns to the same video. Close pauses it. The button requires Android PiP support and permission for FlowTube in system settings.
 - Long-press the FlowTube launcher icon and choose **Settings** to see the uBlock Origin version and open **Filter lists**. Use Android Back to return to YouTube. uBlock Origin manages filter updates.
 - FlowTube follows the Android theme. The live browser session survives rotation and ordinary backgrounding. If Android recreates an existing task after process death, FlowTube can reopen its YouTube watch page using the video ID. Playback position on the reopened page depends on YouTube.
 - To try account sign-in, open **You → Sign in** in the embedded site. The Google sign-in page opened in device testing. Completing sign-in and restoring an authenticated session still need an account test. Google can reject OAuth requests made inside embedded browsers. [Google OAuth policies](https://developers.google.com/identity/protocols/oauth2/policies)
@@ -49,14 +50,15 @@ The `phase1` intents are available in the debug build. The app presents the site
 2. Tap **Play**, then enter fullscreen through the player. Rotate to landscape and check that the video and elapsed time continue. Press Android Back once to return to the inline player and again to return to the preceding page.
 3. While playing, press Home and reopen FlowTube from the launcher. The watch page should remain. On the tested phone, YouTube stopped its audio while the app was in the background.
 4. To check Android task restoration in a debuggable build, start from the watch page, press Home, and run `adb shell pidof org.flowtube.android`. Replace `PID` in `adb shell run-as org.flowtube.android kill -9 PID` with the main process ID. Reopen FlowTube from the launcher. The watch page should reopen under a new process. The browser history and current playback position belong to the original live session.
-5. Check the FlowTube launcher shortcut. Open **Filter lists**, check that the uBlock Origin dashboard loaded, and press Back. `adb logcat -d -s FlowTube` shows extension startup and content-process failures. Debug builds also log fullscreen and session lifecycle events.
+5. While the video is playing fullscreen, tap **Picture-in-picture**, then go to the launcher. Confirm that the floating window shows moving video with audio. Open its controls and expand it to check that the original video continues. Enter PiP again, close the window, and check that its audio stops.
+6. Check the FlowTube launcher shortcut. Open **Filter lists**, check that the uBlock Origin dashboard loaded, and press Back. `adb logcat -d -s FlowTube` shows extension startup and content-process failures. Debug builds also log fullscreen and picture-in-picture transitions.
 
 ## Playback and lifecycle results
 
 - On the Android 17 ARM64 phone, the video continued in landscape fullscreen at 0:27 and in the portrait inline player at 0:34 after Android Back. A second Back returned to the preceding page. The app kept its main process throughout the rotation.
 - The app reopened the same watch page after its process was killed while backgrounded. Short foreground tests on the same device showed roughly 306–317 MiB proportional set size for the main app process across YouTube Home and playback. Separate Gecko content processes and longer playback sessions were outside those memory samples.
-- During inline playback, Android showed an active media audio stream. That stream stopped after Home, and the watch page was still present when reopened. Background playback is unavailable in this tested configuration.
-- Android exposes picture-in-picture support on the tested phone. GeckoView 162 provides an experimental video-specific PiP delegate that supplies a placement token for a second Gecko session. FlowTube currently leaves PiP disabled. [GeckoView changelog](https://mozilla.github.io/geckoview/javadoc/mozilla-central/org/mozilla/geckoview/doc-files/CHANGELOG) · [Android picture-in-picture guide](https://developer.android.com/develop/ui/views/picture-in-picture)
+- During inline playback, Android showed an active media audio stream. That stream stopped after Home, and the watch page was still present when reopened.
+- On the Android 17 ARM64 phone, *Big Buck Bunny* continued with moving video and active audio in the floating player over the launcher. Expanding returned to the same video with audio still active. Closing the window stopped the app's audio. FlowTube uses GeckoView 162's experimental video clone API. The default-size mini-player can crop the video in GeckoView 162. Mozilla fixed the viewport issue in 163. [GeckoView example](https://bugzilla.mozilla.org/show_bug.cgi?id=2065587) · [Cropping issue](https://bugzilla.mozilla.org/show_bug.cgi?id=2095129) · [Android picture-in-picture guide](https://developer.android.com/develop/ui/views/picture-in-picture)
 
 ## Phase 1 results
 

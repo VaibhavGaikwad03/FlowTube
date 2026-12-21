@@ -14,6 +14,8 @@ private const val UBLOCK_XPI = "resource://android/assets/ublock-origin.xpi"
 internal const val LOG_TAG = "FlowTube"
 
 class FlowTubeApplication : Application() {
+    internal var pictureInPicture: PictureInPicturePlayback? = null
+
     internal val runtime by lazy {
         val settings = GeckoRuntimeSettings.Builder()
             .allowInsecureConnections(GeckoRuntimeSettings.HTTPS_ONLY)

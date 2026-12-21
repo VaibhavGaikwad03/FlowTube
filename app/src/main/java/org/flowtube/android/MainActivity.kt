@@ -1,6 +1,7 @@
 package org.flowtube.android
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
@@ -11,8 +12,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,6 +53,9 @@ private const val STATE_SETTINGS = "settings"
 class MainActivity : ComponentActivity() {
     private lateinit var browser: BrowserSession
     private var settingsOpen by mutableStateOf(false)
+    private val supportsPictureInPicture by lazy {
+        packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -80,11 +86,19 @@ class MainActivity : ComponentActivity() {
                     if (openSession != null) {
                         key(openSession) {
                             val bounds = Modifier.fillMaxSize()
-                            AndroidView(
-                                factory = { context -> GeckoView(context).apply { setSession(openSession) } },
-                                modifier = if (fullscreen) bounds else bounds.safeDrawingPadding(),
-                                onRelease = { it.releaseSession() },
-                            )
+                            Box(bounds) {
+                                AndroidView(
+                                    factory = { context -> GeckoView(context).apply { setSession(openSession) } },
+                                    modifier = if (fullscreen) bounds else bounds.safeDrawingPadding(),
+                                    onRelease = { it.releaseSession() },
+                                )
+                                if (supportsPictureInPicture && browser.canStartPictureInPicture && !settingsOpen) {
+                                    Button(
+                                        onClick = ::startPictureInPicture,
+                                        modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp),
+                                    ) { Text("Picture-in-picture") }
+                                }
+                            }
                         }
                     } else {
                         Column(
@@ -140,6 +154,23 @@ class MainActivity : ComponentActivity() {
         outState.putString(STATE_VIDEO, browser.videoId)
         outState.putBoolean(STATE_SETTINGS, settingsOpen)
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onStop() {
+        browser.cancelPendingPictureInPicture()
+        super.onStop()
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        (application as FlowTubeApplication).pictureInPicture?.takeIf { it.returningToBrowser }
+            ?.close(pauseSource = false, sourceVisible = true)
+    }
+
+    private fun startPictureInPicture() {
+        browser.startPictureInPicture {
+            startActivity(Intent(this, PictureInPictureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
     }
 
     private fun testPage(intent: Intent): String? = if (BuildConfig.DEBUG) {

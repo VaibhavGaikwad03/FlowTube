@@ -9,4 +9,7 @@
         <item name="postSplashScreenTheme">@style/Theme.FlowTube</item>
     </style>
     <color name="flowtube_window">#FFFFFF</color>
+    <style name="Theme.FlowTube.PictureInPicture" parent="Theme.FlowTube">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
 </resources>
