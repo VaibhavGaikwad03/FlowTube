@@ -50,18 +50,28 @@ class FlowTubeApplication : Application() {
 
         val result = controller.list().then { installed ->
             val existing = installed?.singleOrNull { it.id == UBLOCK_ID }
-            if (existing == null) {
-                controller.install(UBLOCK_XPI, WebExtensionController.INSTALLATION_METHOD_FROM_FILE)
-            } else {
+            if (existing != null && !isOlderThanBundled(existing.metaData.version)) {
                 Log.i(LOG_TAG, "Reusing installed uBlock Origin")
                 GeckoResult.fromValue(existing)
+            } else {
+                if (existing != null) {
+                    Log.i(LOG_TAG, "Updating uBlock Origin from ${existing.metaData.version} to $UBLOCK_VERSION")
+                }
+                // Installing over the same extension ID lets Gecko preserve its storage and settings.
+                controller.install(UBLOCK_XPI, WebExtensionController.INSTALLATION_METHOD_FROM_FILE)
             }
         }.map { extension ->
             checkNotNull(extension)
-            check(extension.id == UBLOCK_ID && extension.metaData.enabled) {
+            val metadata = extension.metaData
+            check(extension.id == UBLOCK_ID && metadata.enabled &&
+                !isOlderThanBundled(metadata.version) &&
+                metadata.requiredDataCollectionPermissions.all { it == "none" } &&
+                metadata.grantedOptionalDataCollectionPermissions.isEmpty() &&
+                !metadata.allowedInPrivateBrowsing
+            ) {
                 "uBlock Origin is unavailable or disabled"
             }
-            Log.i(LOG_TAG, "uBlock Origin ${extension.metaData.version} enabled")
+            Log.i(LOG_TAG, "uBlock Origin ${metadata.version} enabled")
             extension
         }
 
@@ -75,5 +85,17 @@ class FlowTubeApplication : Application() {
             },
         )
         return result
+    }
+
+    private fun isOlderThanBundled(installedVersion: String): Boolean {
+        if (installedVersion == UBLOCK_VERSION) return false
+        val installed = installedVersion.split('.').map(String::toInt)
+        val bundled = UBLOCK_VERSION.split('.').map(String::toInt)
+        for (index in 0 until maxOf(installed.size, bundled.size)) {
+            val current = installed.getOrElse(index) { 0 }
+            val required = bundled.getOrElse(index) { 0 }
+            if (current != required) return current < required
+        }
+        return false
     }
 }
