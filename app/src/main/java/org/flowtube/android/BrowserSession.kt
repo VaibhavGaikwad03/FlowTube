@@ -89,7 +89,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = playbackPlaying && !privateControl
 
     val canMinimize: Boolean
-        get() = !privateControl && !miniplayerOpen && isVideoPage(currentPage?.url)
+        get() = !privateControl && !miniplayerOpen && isVideoPage(currentPage?.url, includeShorts = false)
 
     val pendingSharedUrl: String?
         get() = if (privateControl) null else pendingSharedVideo?.watchUrl
@@ -747,9 +747,13 @@ private fun watchVideoId(url: String?): String? = youtubeUri(url)?.takeIf { it.e
 
 private fun videoKey(url: String?): String? = watchVideoId(url) ?: youtubeUri(url)?.lastPathSegment
 
-private fun isVideoPage(url: String?): Boolean {
+private fun isVideoPage(url: String?, includeShorts: Boolean = true): Boolean {
     val path = youtubeUri(url)?.encodedPath ?: return false
-    return if (path == "/watch") watchVideoId(url) != null else shortOrLivePath.matches(path)
+    return when {
+        path == "/watch" -> watchVideoId(url) != null
+        !includeShorts && path.startsWith("/shorts/") -> false
+        else -> shortOrLivePath.matches(path)
+    }
 }
 
 private val shortOrLivePath = Regex("/(?:shorts|live)/${videoIdPattern.pattern}/?")

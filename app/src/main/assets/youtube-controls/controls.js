@@ -6,11 +6,16 @@ function isVideoPage(url) {
     return url.pathname === "/watch" || videoPath.test(url.pathname);
 }
 
+function canMinimize(url) {
+    return isVideoPage(url) && !url.pathname.startsWith("/shorts/");
+}
+
 function send(message) {
     return browser.runtime.sendNativeMessage("youtubeControls", message);
 }
 
 function minimize(player, request) {
+    if (!canMinimize(location)) return;
     const message = { action: "minimize" };
     if (request !== undefined) message.request = request;
     if (player) {
@@ -151,7 +156,7 @@ let drag = null;
 
 window.addEventListener("touchstart", (event) => {
     drag = null;
-    if (!event.isTrusted || event.touches.length !== 1 || !isVideoPage(location) ||
+    if (!event.isTrusted || event.touches.length !== 1 || !canMinimize(location) ||
         !matchMedia("(orientation: portrait)").matches || document.fullscreenElement ||
         !(event.target instanceof Element) || event.target.closest("a, input, [role='slider']")) {
         return;
@@ -168,7 +173,7 @@ window.addEventListener("touchstart", (event) => {
 }, { capture: true, passive: true });
 
 window.addEventListener("touchmove", (event) => {
-    if (!drag || event.touches.length !== 1) {
+    if (!drag || event.touches.length !== 1 || !canMinimize(location)) {
         drag = null;
         return;
     }
