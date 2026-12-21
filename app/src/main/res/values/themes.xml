@@ -4,7 +4,7 @@
         <item name="android:windowBackground">@color/flowtube_window</item>
     </style>
     <style name="Theme.FlowTube.Starting" parent="Theme.SplashScreen">
-        <item name="windowSplashScreenBackground">@color/flowtube_window</item>
+        <item name="windowSplashScreenBackground">@android:color/black</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
         <item name="postSplashScreenTheme">@style/Theme.FlowTube</item>
     </style>
