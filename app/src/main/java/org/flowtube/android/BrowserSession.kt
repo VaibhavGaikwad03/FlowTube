@@ -94,7 +94,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = !privateControl && !miniplayerOpen && isVideoPage(currentPage?.url, includeShorts = false)
 
     val pendingSharedUrl: String?
-        get() = if (privateControl) null else pendingSharedVideo?.watchUrl
+        get() = if (privateControl) null else pendingSharedVideo?.playbackUrl
 
     fun start(initialTestPage: String?, restoredVideoId: String?, sharedVideo: YouTubeVideo? = null) {
         if (starting || session != null || cleared) return
@@ -648,7 +648,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             return
         }
         pendingSharedVideo = null
-        openVideo(video.watchUrl, preserveBrowsePage = isBrowsePage(currentPage?.url))
+        openVideo(video.playbackUrl, preserveBrowsePage = isBrowsePage(currentPage?.url))
     }
 
     private fun openVideo(url: String, preserveBrowsePage: Boolean, startPlayback: Boolean = false) {

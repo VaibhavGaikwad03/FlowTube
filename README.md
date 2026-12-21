@@ -26,6 +26,10 @@ The **v0.4.0 preview** runs on ARM64 phones with Android 8.0 or later. Download 
 
 Long-press the FlowTube launcher icon and choose **Settings → Filter lists** to manage uBlock Origin. To try signing in, open **You → Sign in** in the embedded site. Google can restrict sign-in inside embedded browsers. [Google OAuth policies](https://developers.google.com/identity/protocols/oauth2/policies)
 
+### YouTube link picker
+
+In current source builds, open **FlowTube Settings → YouTube link settings**, turn on **Open supported links**, and add the YouTube domains you use. If Android shows **Opens in YouTube** next to a domain, turn off **Open supported links** under **Android Settings → Apps → YouTube → Open by default**, then add that domain in FlowTube. Android will route those video links to a picker that offers FlowTube and available apps. [How Android handles web links](https://developer.android.com/training/app-links/verify-applinks#allow-user-choose-app)
+
 ## Privacy
 
 FlowTube has no account backend or analytics. YouTube and uBlock Origin use the app-private Gecko profile, and Android backup excludes that profile. The app uses HTTPS-only mode and keeps remote debugging disabled.

@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.PictureInPictureUiState
 import android.app.RemoteAction
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -16,8 +17,10 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.util.Rational
 import android.view.View
@@ -227,6 +230,8 @@ class MainActivity : ComponentActivity() {
                                     },
                                     enabled = browser.canOpenFilterLists,
                                 ) { Text("Filter lists") }
+                                TextButton(onClick = ::openYouTubeLinkSettings) { Text("YouTube link settings") }
+                                Text("Enable supported links in Android to choose an app when you open a YouTube video link.")
                             }
                         },
                         confirmButton = {
@@ -238,9 +243,9 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) { registerSettingsShortcut() }
         val sharedVideo = if (savedInstanceState == null) {
-            receiveSharedVideo(intent)
+            receiveVideo(intent)
         } else {
-            savedInstanceState.getString(STATE_PENDING_SHARE)?.let(YouTubeVideo::fromSharedText)
+            savedInstanceState.getString(STATE_PENDING_SHARE)?.let(YouTubeVideo::fromLink)
         }
         browser.start(testPage(intent), savedInstanceState?.getString(STATE_VIDEO), sharedVideo)
     }
@@ -249,7 +254,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         if (intent.action == SETTINGS_ACTION) settingsOpen = true
         testPage(intent)?.let(browser::openTestPage)
-        receiveSharedVideo(intent)?.let { video ->
+        receiveVideo(intent)?.let { video ->
             settingsOpen = false
             browser.openSharedVideo(video)
         }
@@ -362,11 +367,25 @@ class MainActivity : ComponentActivity() {
         return RemoteAction(Icon.createWithResource(this, icon), label, label, pending)
     }
 
-    private fun receiveSharedVideo(intent: Intent): YouTubeVideo? {
+    private fun receiveVideo(intent: Intent): YouTubeVideo? {
+        if (intent.action == OPEN_YOUTUBE_VIDEO) return intent.dataString?.let(YouTubeVideo::fromLink)
         if (intent.action != Intent.ACTION_SEND || intent.type != "text/plain") return null
         val video = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let(YouTubeVideo::fromSharedText)
         if (video == null) Toast.makeText(this, "Share a YouTube video link to FlowTube", Toast.LENGTH_SHORT).show()
         return video
+    }
+
+    private fun openYouTubeLinkSettings() {
+        val app = Uri.fromParts("package", packageName, null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                startActivity(Intent(Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, app))
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Some Android builds expose the setting only through the app info page.
+            }
+        }
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app))
     }
 
     private fun testPage(intent: Intent): String? = if (BuildConfig.DEBUG) {
