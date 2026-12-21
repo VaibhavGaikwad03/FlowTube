@@ -15,6 +15,8 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:exported="true"
             android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.FlowTube.Starting"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -27,14 +29,5 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
-        <activity
-            android:name=".PictureInPictureActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:resizeableActivity="true"
-            android:supportsPictureInPicture="true"
-            android:taskAffinity="${applicationId}.pip"
-            android:theme="@style/Theme.FlowTube.PictureInPicture" />
     </application>
 </manifest>

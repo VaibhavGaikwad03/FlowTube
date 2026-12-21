@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "FlowTube YouTube controls",
+  "version": "1.9",
+  "browser_specific_settings": {
+    "gecko": { "id": "youtube-controls@flowtube.android" }
+  },
+  "permissions": ["geckoViewAddons", "nativeMessaging", "nativeMessagingFromContent"],
+  "content_scripts": [{
+    "matches": ["https://m.youtube.com/*", "https://www.youtube.com/*"],
+    "js": ["controls.js"],
+    "run_at": "document_start"
+  }]
+}

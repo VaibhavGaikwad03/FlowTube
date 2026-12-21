@@ -1,33 +1,57 @@
 package org.flowtube.android
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.PictureInPictureUiState
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.RectF
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
+import android.util.Rational
+import android.view.View
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -35,16 +59,29 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 
 private const val SETTINGS_ACTION = "org.flowtube.android.OPEN_SETTINGS"
@@ -52,12 +89,31 @@ private const val SETTINGS_SHORTCUT = "settings"
 private const val STATE_VIDEO = "video"
 private const val STATE_PENDING_SHARE = "pendingShare"
 private const val STATE_SETTINGS = "settings"
+private const val PIP_CONTROL_ACTION = "org.flowtube.android.PIP_CONTROL"
+private const val PIP_CONTROL_EXTRA = "control"
+
+private enum class PipControl {
+    Previous, PlayPause, Next,
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var browser: BrowserSession
     private var settingsOpen by mutableStateOf(false)
+    private var inPictureInPicture by mutableStateOf(false)
+    private val browserViewId = View.generateViewId()
     private val supportsPictureInPicture by lazy {
         packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+    private val pipControls = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isInPictureInPictureMode || intent.action != PIP_CONTROL_ACTION) return
+            when (PipControl.entries.getOrNull(intent.getIntExtra(PIP_CONTROL_EXTRA, -1))) {
+                PipControl.Previous -> browser.changeFloatingVideo("previous")
+                PipControl.PlayPause -> browser.toggleFloatingPlayback()
+                PipControl.Next -> browser.changeFloatingVideo("next")
+                null -> Unit
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,11 +121,26 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         browser = ViewModelProvider(this)[BrowserSession::class.java]
+        browser.capturePlayerPreview = ::capturePlayerPreview
         settingsOpen = savedInstanceState?.getBoolean(STATE_SETTINGS) ?: (intent.action == SETTINGS_ACTION)
+        if (supportsPictureInPicture) {
+            ContextCompat.registerReceiver(
+                this, pipControls, IntentFilter(PIP_CONTROL_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
 
         setContent {
             val fullscreen = browser.fullscreen
             val landscapeFullscreen = fullscreen && browser.fullscreenVideoIsLandscape
+            val autoEnter = browser.canStartPictureInPicture && !settingsOpen
+            val pictureInPictureRatio = browser.pictureInPicture?.aspectRatio ?: Rational(16, 9)
+            val playing = browser.playbackPlaying
+            val controlsAvailable = browser.canControlPlayback
+            LaunchedEffect(autoEnter, pictureInPictureRatio, playing, controlsAvailable, inPictureInPicture) {
+                if (supportsPictureInPicture) {
+                    setPictureInPictureParams(pictureInPictureParams(pictureInPictureRatio, autoEnter))
+                }
+            }
             LaunchedEffect(landscapeFullscreen) {
                 requestedOrientation = if (landscapeFullscreen) {
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -88,47 +159,55 @@ class MainActivity : ComponentActivity() {
                     controller.show(bars)
                 }
             }
-            BackHandler(enabled = fullscreen || browser.canGoBack, onBack = browser::navigateBack)
+            val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+            val minimizeOnBack = portrait && browser.canMinimize
+            BackHandler(
+                enabled = !inPictureInPicture &&
+                    (fullscreen || browser.canGoBack || browser.miniplayerOpen || minimizeOnBack),
+            ) {
+                browser.navigateBack(allowMiniplayer = portrait)
+            }
 
             val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
             MaterialTheme(colorScheme = colors) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    val openSession = browser.session
-                    if (openSession != null) {
-                        key(openSession) {
-                            val bounds = Modifier.fillMaxSize()
-                            Box(bounds) {
-                                AndroidView(
-                                    factory = { context -> GeckoView(context).apply { setSession(openSession) } },
-                                    modifier = if (fullscreen) bounds else bounds.safeDrawingPadding(),
-                                    onRelease = { it.releaseSession() },
-                                )
-                                if (supportsPictureInPicture && browser.canStartPictureInPicture && !settingsOpen) {
-                                    Button(
-                                        onClick = ::startPictureInPicture,
-                                        modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp),
-                                    ) { Text("Picture-in-picture") }
+                    val bounds = Modifier.fillMaxSize()
+                    val playback = browser.pictureInPicture
+                    Box(if (fullscreen || inPictureInPicture) bounds else bounds.safeDrawingPadding()) {
+                        if (inPictureInPicture) {
+                            Box(bounds.background(Color.Black)) {
+                                if (playback != null) GeckoContent(playback.player, bounds, texture = true)
+                            }
+                        } else {
+                            val openSession = browser.session
+                            if (openSession != null) {
+                                GeckoContent(openSession, bounds, viewId = browserViewId)
+                            } else {
+                                Column(
+                                    modifier = bounds,
+                                    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    val error = browser.error
+                                    if (error != null) {
+                                        Text(error)
+                                        Button(onClick = browser::retry) { Text("Retry") }
+                                    } else {
+                                        CircularProgressIndicator()
+                                        Text("Starting uBlock Origin")
+                                    }
                                 }
                             }
-                        }
-                    } else {
-                        Column(
-                            modifier = Modifier.fillMaxSize().safeDrawingPadding(),
-                            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            val error = browser.error
-                            if (error != null) {
-                                Text(error)
-                                Button(onClick = browser::retry) { Text("Retry") }
-                            } else {
-                                CircularProgressIndicator()
-                                Text("Starting uBlock Origin")
+                            if (browser.miniplayerOpen) {
+                                Miniplayer(
+                                    browser,
+                                    Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 60.dp),
+                                )
                             }
                         }
                     }
                 }
-                if (settingsOpen) {
+                if (settingsOpen && !inPictureInPicture) {
                     AlertDialog(
                         onDismissRequest = { settingsOpen = false },
                         title = { Text("FlowTube settings") },
@@ -177,21 +256,104 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && supportsPictureInPicture &&
+            !settingsOpen && browser.canStartPictureInPicture
+        ) {
+            val ratio = browser.pictureInPicture?.aspectRatio ?: Rational(16, 9)
+            enterPictureInPictureMode(pictureInPictureParams(ratio, autoEnter = false))
+        }
+    }
+
+    override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
+        super.onPictureInPictureUiStateChanged(pipState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && pipState.isTransitioningToPip) {
+            showPictureInPicture()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (BuildConfig.DEBUG) Log.d(LOG_TAG, "Picture-in-picture active=$isInPictureInPictureMode")
+        if (isInPictureInPictureMode) {
+            showPictureInPicture()
+        } else {
+            inPictureInPicture = false
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) restoreBrowserFromPictureInPicture()
+        }
+    }
+
+    private fun showPictureInPicture() {
+        if (inPictureInPicture) return
+        inPictureInPicture = true
+        browser.startPictureInPicture {
+            if (isInPictureInPictureMode) moveTaskToBack(true)
+        }
+    }
+
     override fun onStop() {
-        browser.cancelPendingPictureInPicture()
+        browser.stopBackgroundPlayback()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (supportsPictureInPicture) unregisterReceiver(pipControls)
+        browser.capturePlayerPreview = null
+        super.onDestroy()
+    }
+
+    private fun capturePlayerPreview(bounds: RectF): GeckoResult<Bitmap>? {
+        val view = findViewById<GeckoView>(browserViewId) ?: return null
+        if (view.session !== browser.session || inPictureInPicture) return null
+        return view.capturePixels().map { page ->
+            page?.let {
+                val left = (bounds.left * it.width).toInt()
+                val top = (bounds.top * it.height).toInt()
+                val width = (bounds.right * it.width).toInt() - left
+                val height = (bounds.bottom * it.height).toInt() - top
+                if (width > 0 && height > 0) Bitmap.createBitmap(it, left, top, width, height) else null
+            }
+        }
     }
 
     override fun onPostResume() {
         super.onPostResume()
-        (application as FlowTubeApplication).pictureInPicture?.takeIf { it.returningToBrowser }
-            ?.close(pauseSource = false, sourceVisible = true)
+        if (!isInPictureInPictureMode) restoreBrowserFromPictureInPicture()
     }
 
-    private fun startPictureInPicture() {
-        browser.startPictureInPicture {
-            startActivity(Intent(this, PictureInPictureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
+    private fun restoreBrowserFromPictureInPicture() {
+        inPictureInPicture = false
+        browser.leavePictureInPicture()
+    }
+
+    private fun pictureInPictureParams(ratio: Rational, autoEnter: Boolean): PictureInPictureParams =
+        PictureInPictureParams.Builder().setAspectRatio(ratio).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAutoEnterEnabled(autoEnter)
+            val playing = browser.playbackPlaying
+            val controlsAvailable = browser.canControlPlayback
+            val playPause = pipAction(
+                PipControl.PlayPause,
+                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (playing) "Pause video" else "Play video",
+            ).apply { isEnabled = playing || controlsAvailable }
+            setActions(
+                if (controlsAvailable && maxNumPictureInPictureActions >= 3) {
+                    listOf(
+                        pipAction(PipControl.Previous, android.R.drawable.ic_media_previous, "Previous video"),
+                        playPause,
+                        pipAction(PipControl.Next, android.R.drawable.ic_media_next, "Next video"),
+                    )
+                } else {
+                    listOf(playPause)
+                },
+            )
+        }.build()
+
+    private fun pipAction(control: PipControl, icon: Int, label: String): RemoteAction {
+        val intent = Intent(PIP_CONTROL_ACTION).setPackage(packageName).putExtra(PIP_CONTROL_EXTRA, control.ordinal)
+        val pending = PendingIntent.getBroadcast(this, control.ordinal, intent, PendingIntent.FLAG_IMMUTABLE)
+        return RemoteAction(Icon.createWithResource(this, icon), label, label, pending)
     }
 
     private fun receiveSharedVideo(intent: Intent): YouTubeVideo? {
@@ -220,5 +382,98 @@ class MainActivity : ComponentActivity() {
             )
             .build()
         shortcuts.addDynamicShortcuts(listOf(shortcut))
+    }
+}
+
+@Composable
+private fun Miniplayer(browser: BrowserSession, modifier: Modifier) {
+    val playback = browser.pictureInPicture
+    val preview = browser.miniplayerPreview
+    val ratio = playback?.aspectRatio?.toFloat() ?: preview?.let { it.width.toFloat() / it.height } ?: 16f / 9f
+    val playing = browser.playbackPlaying
+    val videoWidth = minOf(208f, 200f * ratio).dp
+    val videoHeight = videoWidth / ratio
+    val bounds = Modifier.fillMaxSize()
+    Box(
+        modifier.size(width = maxOf(videoWidth, 112.dp), height = videoHeight)
+            .clip(RoundedCornerShape(16.dp)).background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        val frame = Modifier.width(videoWidth).aspectRatio(ratio)
+        if (playback != null) {
+            GeckoContent(playback.player, frame, texture = true)
+        } else if (preview != null) {
+            Image(preview.asImageBitmap(), null, frame, contentScale = ContentScale.Fit)
+        }
+        Box(
+            bounds.clickable(
+                onClickLabel = "Maximize miniplayer",
+                role = Role.Button,
+                onClick = browser::expandMiniplayer,
+            ).semantics { contentDescription = "Video miniplayer" },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (playback == null && preview == null) {
+                Text("Return to video", color = Color.White)
+            }
+        }
+        MiniplayerButton(
+            if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+            if (playing) "Pause video" else "Play video",
+            Modifier.align(Alignment.BottomStart).padding(start = 4.dp, bottom = 4.dp),
+            enabled = playing || browser.canControlPlayback,
+            onClick = browser::toggleFloatingPlayback,
+        )
+        MiniplayerButton(
+            R.drawable.ic_close,
+            "Close miniplayer",
+            Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 4.dp),
+            onClick = browser::closeMiniplayer,
+        )
+    }
+}
+
+@Composable
+private fun MiniplayerButton(
+    icon: Int,
+    label: String,
+    modifier: Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.size(48.dp).semantics { contentDescription = label },
+    ) {
+        Box(
+            Modifier.size(36.dp).background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painterResource(icon),
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = Color.White.copy(alpha = if (enabled) 1f else 0.5f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GeckoContent(session: GeckoSession, modifier: Modifier, texture: Boolean = false, viewId: Int = View.NO_ID) {
+    key(session) {
+        AndroidView(
+            factory = { context ->
+                GeckoView(context).apply {
+                    id = viewId
+                    isSaveEnabled = false
+                    if (texture) setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+                    setSession(session)
+                }
+            },
+            modifier = modifier,
+            onRelease = { it.releaseSession() },
+        )
     }
 }

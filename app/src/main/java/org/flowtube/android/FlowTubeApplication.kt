@@ -11,11 +11,11 @@ import org.mozilla.geckoview.WebExtensionController
 private const val UBLOCK_ID = "uBlock0@raymondhill.net"
 private const val UBLOCK_VERSION = "1.78.0"
 private const val UBLOCK_XPI = "resource://android/assets/ublock-origin.xpi"
+private const val YOUTUBE_CONTROLS_ID = "youtube-controls@flowtube.android"
+private const val YOUTUBE_CONTROLS_ASSET = "resource://android/assets/youtube-controls/"
 internal const val LOG_TAG = "FlowTube"
 
 class FlowTubeApplication : Application() {
-    internal var pictureInPicture: PictureInPicturePlayback? = null
-
     internal val runtime by lazy {
         val settings = GeckoRuntimeSettings.Builder()
             .allowInsecureConnections(GeckoRuntimeSettings.HTTPS_ONLY)
@@ -27,6 +27,10 @@ class FlowTubeApplication : Application() {
     }
 
     private var pending: GeckoResult<WebExtension>? = null
+
+    internal val youtubeControls by lazy {
+        runtime.webExtensionController.ensureBuiltIn(YOUTUBE_CONTROLS_ASSET, YOUTUBE_CONTROLS_ID)
+    }
 
     internal fun prepareBlocker(): GeckoResult<WebExtension> {
         pending?.let { return it }
