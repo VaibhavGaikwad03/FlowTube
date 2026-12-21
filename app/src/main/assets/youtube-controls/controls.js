@@ -152,16 +152,66 @@ if (isVideoPage(location)) {
     }).catch(() => {});
 }
 
+const homeRefreshDistance = 80;
 let drag = null;
+let refreshingHome = false;
+
+function canRefreshHome(target) {
+    if (refreshingHome || location.pathname !== "/" || document.fullscreenElement || window.scrollY > 0) {
+        return false;
+    }
+    for (let element = target; element; element = element.parentElement) {
+        if (element.scrollTop > 0) return false;
+    }
+    return true;
+}
+
+function showHomeRefreshPull(pull) {
+    if (!drag.indicator) {
+        drag.indicator = document.createElement("div");
+        drag.indicator.setAttribute("aria-hidden", "true");
+        Object.assign(drag.indicator.style, {
+            position: "fixed",
+            left: "50%",
+            zIndex: "2147483647",
+            pointerEvents: "none",
+            boxSizing: "border-box",
+            width: "32px",
+            height: "32px",
+            borderRadius: "50%",
+            backgroundColor: "#10181b",
+            border: "3px solid #254550",
+            borderTopColor: "#00e5ff",
+        });
+        document.documentElement.append(drag.indicator);
+    }
+    const distance = Math.max(0, Math.min(pull, homeRefreshDistance));
+    const indicator = drag.indicator;
+    indicator.style.top = `${12 + distance / 2}px`;
+    indicator.style.transform = `translateX(-50%) rotate(${distance * 4}deg)`;
+    indicator.style.opacity = String(Math.min(1, distance / 32));
+}
+
+function cancelDrag() {
+    drag?.indicator?.remove();
+    drag = null;
+}
 
 window.addEventListener("touchstart", (event) => {
-    drag = null;
-    if (!event.isTrusted || event.touches.length !== 1 || !canMinimize(location) ||
-        !matchMedia("(orientation: portrait)").matches || document.fullscreenElement ||
-        !(event.target instanceof Element) || event.target.closest("a, input, [role='slider']")) {
+    cancelDrag();
+    if (!event.isTrusted || event.touches.length !== 1 || document.fullscreenElement ||
+        !(event.target instanceof Element) || event.target.closest("input, [role='slider']")) {
         return;
     }
     const touch = event.touches[0];
+    if (canRefreshHome(event.target) &&
+        !event.target.closest("textarea, select, [contenteditable], dialog, [role='dialog']")) {
+        drag = { x: touch.clientX, y: touch.clientY, refreshTarget: event.target, claimed: false };
+        return;
+    }
+    if (!canMinimize(location) || !matchMedia("(orientation: portrait)").matches || event.target.closest("a")) {
+        return;
+    }
     for (const player of document.querySelectorAll("#movie_player, video")) {
         const { left, right, top, bottom } = player.getBoundingClientRect();
         if (touch.clientX > left && touch.clientX < right &&
@@ -173,27 +223,50 @@ window.addEventListener("touchstart", (event) => {
 }, { capture: true, passive: true });
 
 window.addEventListener("touchmove", (event) => {
-    if (!drag || event.touches.length !== 1 || !canMinimize(location)) {
-        drag = null;
+    if (!drag || event.touches.length !== 1 ||
+        !(drag.refreshTarget ? canRefreshHome(drag.refreshTarget) : canMinimize(location))) {
+        cancelDrag();
         return;
     }
     const touch = event.touches[0];
     const y = touch.clientY - drag.y;
     const x = Math.abs(touch.clientX - drag.x);
     if (y > 12 && y > x * 1.5) drag.claimed = true;
-    if (!drag.claimed && (y < -12 || x > 12)) drag = null;
-    if (drag?.claimed && event.cancelable) {
-        event.preventDefault();
+    if (!drag.claimed && (y < -12 || x > 12)) {
+        cancelDrag();
+        return;
+    }
+    if (drag.claimed) {
+        if (event.cancelable) event.preventDefault();
+        if (drag.refreshTarget) showHomeRefreshPull(y);
     }
 }, { capture: true, passive: false });
 
 window.addEventListener("touchend", (event) => {
     const started = drag;
-    drag = null;
-    if (!started?.claimed || event.changedTouches.length !== 1) return;
+    if (!started?.claimed || event.changedTouches.length !== 1) {
+        cancelDrag();
+        return;
+    }
     const touch = event.changedTouches[0];
     const y = touch.clientY - started.y;
     const x = Math.abs(touch.clientX - started.x);
+    if (started.refreshTarget) {
+        if (y >= homeRefreshDistance && y > x * 1.5 && canRefreshHome(started.refreshTarget)) {
+            showHomeRefreshPull(homeRefreshDistance);
+            started.indicator.animate([
+                { transform: "translateX(-50%) rotate(0deg)" },
+                { transform: "translateX(-50%) rotate(360deg)" },
+            ], { duration: 650, iterations: Infinity });
+            refreshingHome = true;
+            drag = null;
+            location.reload();
+        } else {
+            cancelDrag();
+        }
+        return;
+    }
+    drag = null;
     if (y >= 64 && y > x * 1.5) {
         // Let YouTube finish the touch and release its temporary 2× speed before we hide the player.
         setTimeout(() => {
@@ -202,4 +275,4 @@ window.addEventListener("touchend", (event) => {
     }
 }, { capture: true, passive: true });
 
-window.addEventListener("touchcancel", () => { drag = null; }, { capture: true, passive: true });
+window.addEventListener("touchcancel", cancelDrag, { capture: true, passive: true });

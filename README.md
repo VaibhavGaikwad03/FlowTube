@@ -17,6 +17,7 @@ On macOS or Linux, use `sh ./gradlew` with the same tasks. The debug build targe
 
 ## Use FlowTube
 
+- Swipe down from the top of YouTube Home to refresh the feed.
 - In YouTube or another app, tap **Share** on a video and choose **FlowTube**. This opens YouTube watch, `youtu.be`, Shorts, and live video links. Shared start times such as `t=90` or `t=1m30s` carry over to playback.
 - Tap the fullscreen button in the YouTube player. FlowTube requests landscape for wide videos in fullscreen and follows Android's rotation preference again when you exit. Android Back exits fullscreen first.
 - Press **Back** or swipe down on an inline portrait video to open the miniplayer. In the Shorts feed, swipes move between reels and **Back** follows normal navigation. Playing videos in the miniplayer keep playing, paused videos keep their frame, and unstarted videos show a thumbnail. The YouTube feed or search results stay at the original scroll position. If you opened the video directly, the miniplayer appears over YouTube Home. Use **Play/Pause** and **Close** on the video, or tap the video to expand it.
