@@ -1,6 +1,7 @@
 package org.flowtube.android
 
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
@@ -66,6 +67,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val fullscreen = browser.fullscreen
+            val landscapeFullscreen = fullscreen && browser.fullscreenVideoIsLandscape
+            LaunchedEffect(landscapeFullscreen) {
+                requestedOrientation = if (landscapeFullscreen) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
             LaunchedEffect(fullscreen) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 val bars = WindowInsetsCompat.Type.systemBars()

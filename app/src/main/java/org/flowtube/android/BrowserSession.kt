@@ -38,6 +38,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         private set
     var fullscreen by mutableStateOf(false)
         private set
+    var fullscreenVideoIsLandscape by mutableStateOf(false)
+        private set
     var canGoBack by mutableStateOf(false)
         private set
     var videoId: String? = null
@@ -117,6 +119,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 metadata: MediaSession.ElementMetadata?,
             ) {
                 if (session !== this@BrowserSession.session) return
+                fullscreenVideoIsLandscape = enabled && metadata != null &&
+                    metadata.height > 0 && metadata.width > metadata.height
                 videoAspectRatio = Rational(16, 9)
                 if (enabled && metadata != null && metadata.width > 0 && metadata.height > 0) {
                     val ratio = Rational(metadata.width.toInt(), metadata.height.toInt())
@@ -242,6 +246,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         playingMedia = null
         session = null
         fullscreen = false
+        fullscreenVideoIsLandscape = false
         canGoBack = false
         if (deadSession.isOpen) deadSession.close()
         error = "The page stopped. You can reopen it."
