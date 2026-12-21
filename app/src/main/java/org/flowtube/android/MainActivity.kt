@@ -7,6 +7,7 @@ import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -49,6 +50,7 @@ import org.mozilla.geckoview.GeckoView
 private const val SETTINGS_ACTION = "org.flowtube.android.OPEN_SETTINGS"
 private const val SETTINGS_SHORTCUT = "settings"
 private const val STATE_VIDEO = "video"
+private const val STATE_PENDING_SHARE = "pendingShare"
 private const val STATE_SETTINGS = "settings"
 
 class MainActivity : ComponentActivity() {
@@ -150,17 +152,27 @@ class MainActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch(Dispatchers.IO) { registerSettingsShortcut() }
-        browser.start(testPage(intent), savedInstanceState?.getString(STATE_VIDEO))
+        val sharedVideo = if (savedInstanceState == null) {
+            receiveSharedVideo(intent)
+        } else {
+            savedInstanceState.getString(STATE_PENDING_SHARE)?.let(YouTubeVideo::fromSharedText)
+        }
+        browser.start(testPage(intent), savedInstanceState?.getString(STATE_VIDEO), sharedVideo)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == SETTINGS_ACTION) settingsOpen = true
         testPage(intent)?.let(browser::openTestPage)
+        receiveSharedVideo(intent)?.let { video ->
+            settingsOpen = false
+            browser.openSharedVideo(video)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(STATE_VIDEO, browser.videoId)
+        outState.putString(STATE_PENDING_SHARE, browser.pendingSharedUrl)
         outState.putBoolean(STATE_SETTINGS, settingsOpen)
         super.onSaveInstanceState(outState)
     }
@@ -180,6 +192,13 @@ class MainActivity : ComponentActivity() {
         browser.startPictureInPicture {
             startActivity(Intent(this, PictureInPictureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
+    }
+
+    private fun receiveSharedVideo(intent: Intent): YouTubeVideo? {
+        if (intent.action != Intent.ACTION_SEND || intent.type != "text/plain") return null
+        val video = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let(YouTubeVideo::fromSharedText)
+        if (video == null) Toast.makeText(this, "Share a YouTube video link to FlowTube", Toast.LENGTH_SHORT).show()
+        return video
     }
 
     private fun testPage(intent: Intent): String? = if (BuildConfig.DEBUG) {

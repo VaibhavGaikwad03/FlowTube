@@ -16,8 +16,8 @@ android {
         applicationId = "org.flowtube.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.1"
+        versionCode = 6
+        versionName = "0.4.0"
     }
 
     splits {
@@ -45,7 +45,8 @@ android {
 }
 
 dependencies {
-    implementation("org.mozilla.geckoview:geckoview:162.0.20261214154921")
+    // GeckoView 163 fixes cropping in the default-size picture-in-picture window.
+    implementation("org.mozilla.geckoview:geckoview-beta:163.0.20261221090540")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-splashscreen:1.2.0")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))

@@ -17,9 +17,6 @@ import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.PictureInPictureController
 import org.mozilla.geckoview.WebExtension
 
-private const val YOUTUBE = "https://m.youtube.com"
-private val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
-
 @OptIn(ExperimentalGeckoViewApi::class)
 internal class BrowserSession(application: Application) : AndroidViewModel(application) {
     private val flowTube = application as FlowTubeApplication
@@ -28,9 +25,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private var cleared = false
     private var testPage: String? = null
     private var privateControl = false
+    private var pendingSharedVideo: YouTubeVideo? = null
     private var playingMedia by mutableStateOf<MediaSession?>(null)
-    private var videoAspectRatio = Rational(16, 9)
-    private var pendingPictureInPicture: ((String) -> Unit)? = null
+    private var pendingPictureInPicture: ((String, PictureInPictureController.VideoDetails) -> Unit)? = null
 
     var session by mutableStateOf<GeckoSession?>(null)
         private set
@@ -59,13 +56,17 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     val canStartPictureInPicture: Boolean
         get() = fullscreen && playingMedia != null && !privateControl
 
-    fun start(initialTestPage: String?, restoredVideoId: String?) {
+    val pendingSharedUrl: String?
+        get() = if (privateControl) null else pendingSharedVideo?.watchUrl
+
+    fun start(initialTestPage: String?, restoredVideoId: String?, sharedVideo: YouTubeVideo? = null) {
         if (starting || session != null || cleared) return
         starting = true
         error = null
         testPage = initialTestPage
         privateControl = initialTestPage == "control"
         videoId = restoredVideoId?.takeIf { !privateControl && videoIdPattern.matches(it) }
+        if (sharedVideo != null) pendingSharedVideo = sharedVideo
         flowTube.prepareBlocker().accept(
             { extension ->
                 starting = false
@@ -121,17 +122,16 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 if (session !== this@BrowserSession.session) return
                 fullscreenVideoIsLandscape = enabled && metadata != null &&
                     metadata.height > 0 && metadata.width > metadata.height
-                videoAspectRatio = Rational(16, 9)
-                if (enabled && metadata != null && metadata.width > 0 && metadata.height > 0) {
-                    val ratio = Rational(metadata.width.toInt(), metadata.height.toInt())
-                    if (ratio.toFloat() in (1f / 2.39f)..2.39f) videoAspectRatio = ratio
-                }
             }
         }
         newSession.setPictureInPictureDelegate(object : PictureInPictureController.SessionPictureInPicture.Delegate {
-            override fun onEnterPictureInPicture(session: GeckoSession, placementToken: String) {
+            override fun onEnterPictureInPicture(
+                session: GeckoSession,
+                placementToken: String,
+                videoDetails: PictureInPictureController.VideoDetails,
+            ) {
                 if (session === this@BrowserSession.session && placementToken.isNotEmpty()) {
-                    pendingPictureInPicture?.invoke(placementToken)
+                    pendingPictureInPicture?.invoke(placementToken, videoDetails)
                 }
             }
 
@@ -165,7 +165,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         session = newSession
         newSession.open(flowTube.runtime)
         if (BuildConfig.DEBUG) Log.i(LOG_TAG, "Opened Gecko session (private=$privateControl)")
-        newSession.loadUri(testDestination(testPage) ?: videoId?.let { "$YOUTUBE/watch?v=$it" } ?: YOUTUBE)
+        val sharedVideo = pendingSharedVideo
+        if (sharedVideo != null) {
+            openSharedVideo(sharedVideo)
+        } else {
+            newSession.loadUri(testDestination(testPage) ?: videoId?.let { "$YOUTUBE/watch?v=$it" } ?: YOUTUBE)
+        }
     }
 
     fun retry() {
@@ -178,9 +183,11 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         if (!canStartPictureInPicture || pendingPictureInPicture != null || flowTube.pictureInPicture != null) return
 
         var requestedPlayback: PictureInPicturePlayback? = null
-        val acceptToken: (String) -> Unit = { token ->
+        val acceptToken: (String, PictureInPictureController.VideoDetails) -> Unit = { token, video ->
             pendingPictureInPicture = null
-            val playback = PictureInPicturePlayback(flowTube, source, media, token, videoAspectRatio)
+            val ratio = Rational(video.videoWidth, video.videoHeight)
+            val windowRatio = ratio.takeIf { it.toFloat() in (1f / 2.39f)..2.39f } ?: Rational(16, 9)
+            val playback = PictureInPicturePlayback(flowTube, source, media, token, windowRatio)
             requestedPlayback = playback
             flowTube.pictureInPicture = playback
             openWindow()
@@ -216,6 +223,20 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     fun openFilterLists() {
         filterListsUrl()?.let { session?.loadUri(it) }
+    }
+
+    fun openSharedVideo(video: YouTubeVideo) {
+        val current = session
+        if (current == null) {
+            pendingSharedVideo = video
+            return
+        }
+        pendingSharedVideo = null
+        cancelPendingPictureInPicture()
+        flowTube.pictureInPicture?.takeIf { it.source === current }
+            ?.close(pauseSource = false, sourceVisible = true)
+        if (fullscreen) current.exitFullScreen()
+        current.loadUri(video.watchUrl)
     }
 
     fun openTestPage(page: String) {
