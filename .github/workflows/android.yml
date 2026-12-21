@@ -1,0 +1,50 @@
+name: Android APKs
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17.0.21.1+2'
+      - name: Verify build inputs
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-37.2/android.jar"
+          grep -qx 'Pkg.Revision=2' "$ANDROID_HOME/platforms/android-37.2/source.properties"
+          test -x "$ANDROID_HOME/build-tools/36.1.0/zipalign"
+          sha256sum --check <<'CHECKSUM'
+          47351e2b1a14e7843153a2b8a7dc16d58b9152348abbf81562b631c818d06c2d  app/src/main/assets/ublock-origin.xpi
+          CHECKSUM
+      - name: Build and verify unsigned APKs
+        run: |
+          sh ./gradlew --no-build-cache :app:lintRelease :app:assembleRelease
+          mkdir "$RUNNER_TEMP/flowtube-apks"
+          cp app/build/outputs/apk/release/*-unsigned.apk "$RUNNER_TEMP/flowtube-apks/"
+          sh ./gradlew --no-build-cache :app:clean
+          sh ./gradlew --no-build-cache :app:assembleRelease
+          for abi in arm64-v8a x86_64; do
+            apk="app-$abi-release-unsigned.apk"
+            cmp "$RUNNER_TEMP/flowtube-apks/$apk" "app/build/outputs/apk/release/$apk"
+            "$ANDROID_HOME/build-tools/36.1.0/zipalign" -P 16 -c 4 "$RUNNER_TEMP/flowtube-apks/$apk"
+          done
+          cd "$RUNNER_TEMP/flowtube-apks"
+          sha256sum ./*.apk > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flowtube-unsigned-apks
+          path: ${{ runner.temp }}/flowtube-apks/
+          if-no-files-found: error
+          compression-level: 0

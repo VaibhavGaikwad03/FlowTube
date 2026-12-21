@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.FlowTube" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/flowtube_window</item>
+    </style>
+    <style name="Theme.FlowTube.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/flowtube_window</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
+        <item name="postSplashScreenTheme">@style/Theme.FlowTube</item>
+    </style>
+    <color name="flowtube_window">#FFFFFF</color>
+</resources>

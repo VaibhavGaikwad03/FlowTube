@@ -1,0 +1,86 @@
+# FlowTube
+
+FlowTube is a standalone, open-source Android app that opens the original mobile YouTube site in Mozilla GeckoView with uBlock Origin enabled. Each APK includes GeckoView and the official uBlock Origin extension. The app uses the supplied FlowTube artwork for its launcher icon and splash screen.
+
+## Build and install
+
+Use JDK 17, Android SDK Platform 37.2 and Android SDK Build Tools 36.1.0. Set `ANDROID_HOME` to the Android SDK directory or open this project in Android Studio.
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:lintDebug
+```
+
+On macOS or Linux, use `sh ./gradlew` with the same tasks. The debug build targets Android 16 and supports Android 8.0 or later. Each APK includes the supplied FlowTube launcher artwork and everything needed to run on its architecture.
+
+- ARM64 phones: `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`
+- x86-64 emulators: `app/build/outputs/apk/debug/app-x86_64-debug.apk`
+
+## Use FlowTube
+
+- Tap the fullscreen button in the YouTube player and rotate the phone if desired. Android Back exits fullscreen first, then follows the page history.
+- Long-press the FlowTube launcher icon and choose **Settings** to see the uBlock Origin version and open **Filter lists**. Use Android Back to return to YouTube. uBlock Origin manages filter updates.
+- FlowTube follows the Android theme. The live browser session survives rotation and ordinary backgrounding. If Android recreates an existing task after process death, FlowTube can reopen its YouTube watch page using the video ID. Playback position on the reopened page depends on YouTube.
+- To try account sign-in, open **You → Sign in** in the embedded site. The Google sign-in page opened in device testing. Completing sign-in and restoring an authenticated session still need an account test. Google can reject OAuth requests made inside embedded browsers. [Google OAuth policies](https://developers.google.com/identity/protocols/oauth2/policies)
+
+## Verify Phase 1 on a phone
+
+Use an ARM64 Android device with internet access, USB debugging enabled and the Android SDK platform tools on your PATH. Run these commands with one device connected, or add `-s SERIAL` after `adb`.
+
+```sh
+adb devices -l
+adb shell getprop ro.product.cpu.abi
+adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+adb shell am start -W -n org.flowtube.android/.MainActivity
+adb logcat -d -s FlowTube
+```
+
+1. Look for `uBlock Origin 1.78.0 enabled` in the log and the mobile YouTube home page on the phone. Start from a fresh install to observe the install prompt diagnostic.
+2. Run `adb shell am start -n org.flowtube.android/.MainActivity --es phase1 cosmetic`. On Raymond Hill's test page, the ordinary list item should remain visible while both `.ADBox` test items should be hidden.
+3. Run `adb shell am start -S -n org.flowtube.android/.MainActivity --es phase1 filters`. Confirm that **Auto-update filter lists** is checked and that the selected lists have loaded. Leave FlowTube open on an internet connection until an eligible stale list refreshes. Record its update time before and after the automatic refresh. The **Update now** control is a separate check for on-demand fetching.
+4. To check extension state across restarts, reopen **Filter lists** with `adb shell am start -S -n org.flowtube.android/.MainActivity --es phase1 filters`. The log should say `Reusing installed uBlock Origin`. The filters and their saved update times should still be present.
+5. Run `adb shell am start -S -n org.flowtube.android/.MainActivity` to reopen mobile YouTube. Play several recent long videos. Confirm advancing video and audio and seek to another point.
+6. Run `adb shell am start -S -n org.flowtube.android/.MainActivity --es phase1 control` and play the same videos while signed out. The debug control uses a temporary private Gecko session where uBlock Origin has no permission to run. Record video IDs, timestamps and whether either run showed ads. A comparison where the control also receives no ads is inconclusive for YouTube ad blocking. Cold-launch FlowTube without extras to end the control.
+
+The `phase1` intents are available in the debug build. The app presents the site without a browser address bar or tab interface.
+
+## Verify playback and navigation on a phone
+
+1. Start FlowTube normally. Run `adb shell am start -n org.flowtube.android/.MainActivity --es phase2 playback` in the debug build to open the fixed *Big Buck Bunny* test page.
+2. Tap **Play**, then enter fullscreen through the player. Rotate to landscape and check that the video and elapsed time continue. Press Android Back once to return to the inline player and again to return to the preceding page.
+3. While playing, press Home and reopen FlowTube from the launcher. The watch page should remain. On the tested phone, YouTube stopped its audio while the app was in the background.
+4. To check Android task restoration in a debuggable build, start from the watch page, press Home, and run `adb shell pidof org.flowtube.android`. Replace `PID` in `adb shell run-as org.flowtube.android kill -9 PID` with the main process ID. Reopen FlowTube from the launcher. The watch page should reopen under a new process. The browser history and current playback position belong to the original live session.
+5. Check the FlowTube launcher shortcut. Open **Filter lists**, check that the uBlock Origin dashboard loaded, and press Back. `adb logcat -d -s FlowTube` shows extension startup and content-process failures. Debug builds also log fullscreen and session lifecycle events.
+
+## Playback and lifecycle results
+
+- On the Android 17 ARM64 phone, the video continued in landscape fullscreen at 0:27 and in the portrait inline player at 0:34 after Android Back. A second Back returned to the preceding page. The app kept its main process throughout the rotation.
+- The app reopened the same watch page after its process was killed while backgrounded. Short foreground tests on the same device showed roughly 306–317 MiB proportional set size for the main app process across YouTube Home and playback. Separate Gecko content processes and longer playback sessions were outside those memory samples.
+- During inline playback, Android showed an active media audio stream. That stream stopped after Home, and the watch page was still present when reopened. Background playback is unavailable in this tested configuration.
+- Android exposes picture-in-picture support on the tested phone. GeckoView 162 provides an experimental video-specific PiP delegate that supplies a placement token for a second Gecko session. FlowTube 0.2.0 leaves PiP disabled. [GeckoView changelog](https://mozilla.github.io/geckoview/javadoc/mozilla-central/org/mozilla/geckoview/doc-files/CHANGELOG) · [Android picture-in-picture guide](https://developer.android.com/develop/ui/views/picture-in-picture)
+
+## Phase 1 results
+
+- The debug builds passed `:app:assembleDebug` and `:app:lintDebug`. The ARM64 APK passed APK signature and 16 KB ZIP alignment checks.
+- On an Android 17 ARM64 phone, GeckoView opened the mobile YouTube site. During *Big Buck Bunny 60fps 4K* playback, the player advanced from 0:41 to 1:09 and Android reported a started, unmuted media audio stream for FlowTube. [Test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+- Gecko identified the packaged uBlock Origin 1.78.0 as signed, active and enabled. The extension persisted across cold starts and an APK update. On the phone, the dashboard showed auto-updates enabled, 144,142 network filters and 56,341 cosmetic filters. Multiple lists showed refresh timestamps from the current test without pressing **Update now**.
+- The two EasyList cosmetic probes were hidden in the normal profile and visible in the private control on the same phone.
+- On the same phone, the private control showed a sponsored pre-roll for *I Built 100 Houses And Gave Them Away!* Normal FlowTube playback still showed startup buffering at the 13-second check, then played the video to 0:27 with no ad observed. Seeking resumed playback at 6:07. This comparison covered one ad served in the control. [Test video](https://www.youtube.com/watch?v=KkCXLABwHP0)
+
+## Dependencies and source
+
+- GeckoView 162.0.20261214154921 is from Mozilla's stable Maven repository. FlowTube uses the standard signed WebExtension installer and reuses the installed add-on in the Gecko profile. GeckoView reports extension status. uBlock Origin owns list storage, startup filtering and the refresh schedule. [GeckoView embedder guide](https://source.firefox.dev/docs/mobile/android/geckoview/consumer/geckoview-quick-start.html) · [Extension controller API](https://mozilla.github.io/geckoview/javadoc/mozilla-central/org/mozilla/geckoview/WebExtensionController.html)
+- `app/src/main/assets/ublock-origin.xpi` is the unmodified official Firefox package for uBlock Origin 1.78.0. Its SHA-256 is `47351e2b1a14e7843153a2b8a7dc16d58b9152348abbf81562b631c818d06c2d`. The package declares access to all web origins and blocking web requests because uBlock Origin uses these permissions to apply its rules. This app approves the packaged ID and version without granting private browsing or technical and interaction data collection. [Official XPI](https://addons.mozilla.org/firefox/downloads/file/5440433/ublock_origin-1.78.0.xpi) · [uBlock Origin source and build scripts](https://github.com/gorhill/uBlock/tree/832faa22c8a42c1b580b396c7c6e4d822cc7edbd) · [Filter list sources](https://github.com/uBlockOrigin/uAssets)
+- The FlowTube application code is licensed under GPL-3.0-only. uBlock Origin is distributed under its upstream license and includes its own license notices. GeckoView is distributed under the MPL-2.0 with its upstream notices and corresponding source. [FlowTube license](LICENSE) · [GeckoView source revision](https://hg.mozilla.org/releases/mozilla-release/rev/fdd738b6e67272b321ff9d63b5fe032badd32d90) · [Mozilla Public License](https://www.mozilla.org/MPL/2.0/)
+- GeckoFlux (MIT) and AdBlockerBrowser (MPL-2.0) were reference implementations. FlowTube uses original Android host code and the official extension. [GeckoFlux](https://github.com/VrajeshShah/GeckoFlux) · [AdBlockerBrowser](https://github.com/pankajjangid/AdBlockerBrowser)
+
+## Privacy
+
+Websites and uBlock Origin use the app-private Gecko profile for normal storage. FlowTube's Kotlin code has no account service, analytics, credential or cookie access, or backend. GeckoView uses HTTPS-only mode and has remote debugging disabled in both build variants. Android backup and device-transfer rules exclude the profile. The merged APK manifest requests no dangerous Android permissions.
+
+## Release builds
+
+`sh ./gradlew --no-build-cache :app:lintRelease :app:assembleRelease` builds unsigned ARM64 and x86-64 APKs in `app/build/outputs/apk/release/`. On Windows, use `gradlew.bat`.
+
+The [GitHub Actions workflow](.github/workflows/android.yml) pins its actions, JDK, Gradle, and Android build inputs, verifies the uBlock Origin package checksum, and compares the APK bytes from two builds with a clean in between. It uploads the unsigned APKs with a `SHA256SUMS` file. Both ABI outputs matched across two clean builds locally. A hosted run can verify the same checks on GitHub's Ubuntu runner.
+
+Android requires a signed APK to install. Sign the unsigned APK with your release keystore using Android Studio or `apksigner`. Keep the same signing identity for updates. For local device testing, the debug APK is already signed by Gradle. [Android signing guide](https://developer.android.com/studio/publish/app-signing)
