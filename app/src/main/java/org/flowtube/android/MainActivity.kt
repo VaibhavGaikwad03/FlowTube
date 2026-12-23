@@ -33,6 +33,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -40,6 +43,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -55,6 +59,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -89,7 +94,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -111,7 +115,8 @@ private enum class PipControl {
 }
 
 class MainActivity : ComponentActivity() {
-    private lateinit var browser: BrowserSession
+    internal lateinit var browser: BrowserSession
+        private set
     private var settingsOpen by mutableStateOf(false)
     private var inPictureInPicture by mutableStateOf(false)
     private var pictureInPictureUnavailable = false
@@ -135,7 +140,7 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        browser = ViewModelProvider(this)[BrowserSession::class.java]
+        browser = (application as FlowTubeApplication).attachBrowser()
         browser.capturePlayerPreview = ::capturePlayerPreview
         browser.launchSharesheet = ::launchSharesheet
         browser.openExternalLink = ::openExternalLink
@@ -249,7 +254,21 @@ class MainActivity : ComponentActivity() {
                         onDismissRequest = { settingsOpen = false },
                         title = { Text("FlowTube settings") },
                         text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Background playback")
+                                BackgroundPlayback.entries.forEach { mode ->
+                                    Row(
+                                        Modifier.fillMaxWidth().selectable(
+                                            selected = browser.backgroundPlayback == mode,
+                                            role = Role.RadioButton,
+                                            onClick = { browser.selectBackgroundPlayback(mode) },
+                                        ).padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(selected = browser.backgroundPlayback == mode, onClick = null)
+                                        Text(mode.label, Modifier.padding(start = 12.dp))
+                                    }
+                                }
                                 Text(browser.blockerStatus)
                                 TextButton(
                                     onClick = {
@@ -277,7 +296,11 @@ class MainActivity : ComponentActivity() {
         }
         val restored = savedInstanceState?.getString(STATE_VIDEO_URL)?.let(YouTubeVideo::fromLink)
             ?: savedInstanceState?.getString(STATE_VIDEO)?.takeIf(videoIdPattern::matches)?.let { YouTubeVideo(it, null) }
-        browser.start(testPage(intent), restored, sharedVideo)
+        if (browser.session != null && savedInstanceState == null && sharedVideo != null) {
+            browser.openSharedVideo(sharedVideo)
+        } else {
+            browser.start(testPage(intent), restored, sharedVideo)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -338,7 +361,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) browser.stopBackgroundPlayback()
+        if (!isChangingConfigurations) browser.onBackground()
         super.onStop()
     }
 
@@ -349,6 +372,7 @@ class MainActivity : ComponentActivity() {
         browser.openExternalLink = null
         browser.notice = null
         browser.dismissAndroidPictureInPicture = null
+        (application as FlowTubeApplication).detachBrowser(isChangingConfigurations, isFinishing)
         super.onDestroy()
     }
 

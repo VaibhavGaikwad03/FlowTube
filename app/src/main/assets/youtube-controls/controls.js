@@ -21,6 +21,28 @@ function isVideoPage(url) {
         videoPath.test(url.pathname);
 }
 
+let keepPlayerVisible = false;
+
+if (location.origin === "https://m.youtube.com") {
+    // YouTube may unload a hidden player. Gecko and the controls still see the actual document state.
+    const contentDocument = document.wrappedJSObject;
+    const contentWindow = window.wrappedJSObject;
+    const preservePlayback = () => keepPlayerVisible && isVideoPage(location);
+    Object.defineProperties(contentDocument, {
+        hidden: {
+            configurable: true,
+            get: exportFunction(() => !preservePlayback() && document.hidden, contentWindow),
+        },
+        visibilityState: {
+            configurable: true,
+            get: exportFunction(() => preservePlayback() ? "visible" : document.visibilityState, contentWindow),
+        },
+    });
+    window.addEventListener("visibilitychange", (event) => {
+        if (document.hidden && preservePlayback()) event.stopImmediatePropagation();
+    }, true);
+}
+
 function canMinimize(url) {
     return isVideoPage(url) && !url.pathname.startsWith("/shorts/");
 }
@@ -175,12 +197,18 @@ function connectControls() {
         const port = browser.runtime.connectNative(bridge);
         controlsPort = port;
         port.onMessage.addListener((message) => {
+            if (controlsPort !== port) return;
             connectFailures = 0;
-            void receiveCommand(port, message);
+            if (message.action === "backgroundVisibility") {
+                keepPlayerVisible = message.enabled === true;
+            } else {
+                void receiveCommand(port, message);
+            }
         });
         port.onDisconnect.addListener(() => {
             if (controlsPort !== port) return;
             controlsPort = null;
+            keepPlayerVisible = false;
             cancelPlay?.();
             scheduleReconnect();
         });
@@ -367,6 +395,7 @@ window.addEventListener("touchcancel", cancelDrag, { capture: true, passive: tru
 
 window.addEventListener("pagehide", () => {
     activeDocument = false;
+    keepPlayerVisible = false;
     cancelDrag();
     cancelPlay?.();
     clearTimeout(reconnectTimer);

@@ -15,7 +15,9 @@ function fixture({ url = watch, send = () => Promise.resolve(false), video = nul
     const timers = new Map();
     const ports = [];
     const navigations = [];
+    const pageDocument = {};
     let nextTimer = 0;
+    let hidden = false;
     const location = {
         set href(value) {
             const parsed = new URL(value);
@@ -24,6 +26,7 @@ function fixture({ url = watch, send = () => Promise.resolve(false), video = nul
             this.search = parsed.search;
         },
         get href() { return this.url.href; },
+        get origin() { return this.url.origin; },
         assign(value) { navigations.push(value); },
     };
     location.href = url;
@@ -36,9 +39,12 @@ function fixture({ url = watch, send = () => Promise.resolve(false), video = nul
             return nextTimer;
         },
         clearTimeout(id) { timers.delete(id); },
-        window: { addEventListener(name, handler) { listeners.set(name, handler); } },
+        exportFunction: (fn) => fn,
+        window: { wrappedJSObject: {}, addEventListener(name, handler) { listeners.set(name, handler); } },
         document: {
-            visibilityState: "visible",
+            wrappedJSObject: pageDocument,
+            get hidden() { return hidden; },
+            get visibilityState() { return hidden ? "hidden" : "visible"; },
             querySelector(selector) { return selector.includes("video") ? video : null; },
             querySelectorAll(selector) { return selector.includes("#related") ? suggestions : []; },
         },
@@ -60,8 +66,14 @@ function fixture({ url = watch, send = () => Promise.resolve(false), video = nul
     };
     vm.runInNewContext(source, context);
     return {
-        ports, navigations, location,
+        ports, navigations, location, pageDocument,
         fire(name) { listeners.get(name)(); },
+        setHidden(value) {
+            hidden = value;
+            let stopped = false;
+            listeners.get("visibilitychange")?.({ stopImmediatePropagation() { stopped = true; } });
+            return stopped;
+        },
         runTimer(delay) {
             const [id, { fn }] = [...timers].find(([, timer]) => timer.delay === delay);
             timers.delete(id);
@@ -79,6 +91,39 @@ function fixture({ url = watch, send = () => Promise.resolve(false), video = nul
 }
 
 const tick = () => new Promise(setImmediate);
+
+test("only a mobile player authorized by native playback ignores document hiding", () => {
+    const page = fixture();
+    assert.equal(page.setHidden(true), false);
+    assert.equal(page.pageDocument.hidden, true);
+    assert.equal(page.pageDocument.visibilityState, "hidden");
+
+    page.ports[0].receive({ action: "backgroundVisibility", enabled: true });
+    assert.equal(page.setHidden(false), false);
+    assert.equal(page.setHidden(true), true);
+    assert.equal(page.pageDocument.hidden, false);
+    assert.equal(page.pageDocument.visibilityState, "visible");
+
+    page.location.href = home;
+    assert.equal(page.setHidden(true), false);
+    assert.equal(page.pageDocument.visibilityState, "hidden");
+    page.location.href = watch;
+    page.ports[0].receive({ action: "backgroundVisibility", enabled: false });
+    assert.equal(page.setHidden(true), false);
+    assert.equal(page.pageDocument.hidden, true);
+
+    page.ports[0].receive({ action: "backgroundVisibility", enabled: true });
+    page.ports[0].disconnect();
+    assert.equal(page.pageDocument.visibilityState, "hidden");
+    page.runTimer(250);
+    page.ports[0].receive({ action: "backgroundVisibility", enabled: true });
+    assert.equal(page.setHidden(true), false);
+
+    const desktop = fixture({ url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ" });
+    desktop.ports[0].receive({ action: "backgroundVisibility", enabled: true });
+    assert.equal(desktop.setHidden(true), false);
+    assert.equal(desktop.pageDocument.visibilityState, undefined);
+});
 
 test("a lost port reconnects with a bounded retry budget and only one listener after page restore", () => {
     const page = fixture();

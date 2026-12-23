@@ -1,6 +1,7 @@
 package org.flowtube.android
 
-import android.app.Application
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.Handler
@@ -12,7 +13,6 @@ import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ExperimentalGeckoViewApi
@@ -32,8 +32,7 @@ private const val BRIDGE_NAME = "youtubeControls"
 private const val MAX_VIDEO_HISTORY = 32
 
 @OptIn(ExperimentalGeckoViewApi::class)
-internal class BrowserSession(application: Application) : AndroidViewModel(application) {
-    private val flowTube = application as FlowTubeApplication
+internal class BrowserSession(private val flowTube: FlowTubeApplication) {
     private var blocker by mutableStateOf<WebExtension?>(null)
     private var startupAttempt: Any? = null
     private var startupTimeout: Runnable? = null
@@ -53,6 +52,68 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private var cloneSource: BrowserPage? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var foreground = false
+
+    private val preferences = flowTube.getSharedPreferences("playback", Context.MODE_PRIVATE)
+    var backgroundPlayback by mutableStateOf(BackgroundPlayback.entries.firstOrNull {
+        it.name == preferences.getString("background", null)
+    } ?: BackgroundPlayback.PictureInPicture)
+        private set
+
+    fun selectBackgroundPlayback(mode: BackgroundPlayback) {
+        if (mode == backgroundPlayback) return
+        backgroundPlayback = mode
+        preferences.edit().putString("background", mode.name).apply()
+        playbackPage?.let { page ->
+            if (mode == BackgroundPlayback.AudioOnly) {
+                page.playingMedia?.let { publishAudio(page, it) }
+            } else {
+                releaseAudio(page)
+            }
+        }
+    }
+
+    private fun publishAudio(page: BrowserPage, media: MediaSession) {
+        if (backgroundPlayback != BackgroundPlayback.AudioOnly || privateControl || !isVideoPage(page.url)) return
+        val current = flowTube.audioTarget
+        if (current != null && current.media === media) {
+            current.playing = true
+            flowTube.audioService?.sync()
+        } else if (foreground) {
+            current?.media?.pause()
+            flowTube.audioTarget = AudioTarget(page.session, media, page.title)
+            flowTube.audioService?.let {
+                it.sync()
+                return
+            }
+            try {
+                flowTube.startForegroundService(
+                    Intent(flowTube, AudioPlaybackService::class.java).setAction(AudioPlaybackService.ACTION_START),
+                )
+            } catch (e: IllegalStateException) {
+                releaseAudio(page)
+                notice?.invoke("Android could not start background playback.")
+            }
+        }
+    }
+
+    private fun releaseAudio(page: BrowserPage) {
+        if (flowTube.audioTarget?.source === page.session) {
+            flowTube.audioTarget = null
+            flowTube.audioService?.sync()
+        }
+    }
+
+    fun onAudioTargetChanged(previous: GeckoSession?, current: GeckoSession?) {
+        for (page in listOfNotNull(currentPage, minimizedPage, browseBeforeVideo)) {
+            if (page.session === previous || page.session === current) updateBackgroundVisibility(page)
+        }
+    }
+
+    private fun updateBackgroundVisibility(page: BrowserPage) {
+        val port = page.controlsPort ?: return
+        val enabled = flowTube.audioTarget?.source === page.session
+        port.postMessage(JSONObject().put("action", "backgroundVisibility").put("enabled", enabled))
+    }
 
     var pictureInPicture by mutableStateOf<PictureInPicturePlayback?>(null)
         private set
@@ -108,7 +169,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = session != null && !privateControl && filterListsUrl() != null
 
     val canStartPictureInPicture: Boolean
-        get() = playbackPlaying && !privateControl && isVideoPage(playbackPage?.url)
+        get() = backgroundPlayback == BackgroundPlayback.PictureInPicture && playbackPlaying &&
+            !privateControl && isVideoPage(playbackPage?.url)
 
     val canMinimize: Boolean
         get() = !privateControl && !miniplayerOpen && isVideoPage(currentPage?.url, includeShorts = false)
@@ -229,7 +291,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     }
 
     private fun createBrowserPage(): BrowserPage {
-        val settings = GeckoSessionSettings.Builder().usePrivateMode(privateControl).build()
+        val settings = GeckoSessionSettings.Builder().usePrivateMode(privateControl).suspendMediaWhenInactive(false).build()
         val newSession = GeckoSession(settings)
         val page = BrowserPage(newSession)
         youtubeControls?.let { controls ->
@@ -257,6 +319,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                                 handleCommandResult(page, message)
                             }
                         })
+                        updateBackgroundVisibility(page)
                     }
 
                     override fun onMessage(
@@ -339,6 +402,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         newSession.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
                 if (!owns(page) || url == "about:blank") return
+                if (!foreground && flowTube.audioTarget?.source === session) page.playingMedia?.pause()
+                releaseAudio(page)
+                page.title = "FlowTube playback"
                 clearMinimize(page)
                 page.secureHost = null
                 disconnectControls(page)
@@ -363,7 +429,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         }
         newSession.mediaSessionDelegate = object : MediaSession.Delegate {
             override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
-                if (!foreground || playbackPage !== page || page.closed) {
+                val authorized = flowTube.audioTarget?.let { it.source === session && it.media === mediaSession } == true
+                if ((!foreground && !authorized) || playbackPage !== page || page.closed) {
                     if (!page.closed) mediaSession.pause()
                     return
                 }
@@ -371,22 +438,50 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 if (page.commandAction == "play") clearCommand(page)
                 page.hasPlayedVideo = true
                 page.playingMedia = mediaSession
-                if (floatingPlaybackPage === page && dismissPictureInPicture == null) {
+                publishAudio(page, mediaSession)
+                if (foreground && floatingPlaybackPage === page && dismissPictureInPicture == null) {
                     startVideoClone(onReady = { miniplayerPreview = null }, onFailed = {})
                 }
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
                 if (page.playingMedia === mediaSession) page.playingMedia = null
+                val target = flowTube.audioTarget ?: return
+                if (target.source === session && target.media === mediaSession) {
+                    target.playing = false
+                    flowTube.audioService?.sync()
+                }
             }
 
-            override fun onStop(session: GeckoSession, mediaSession: MediaSession) = onPause(session, mediaSession)
+            override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
+                if (flowTube.audioTarget?.media === mediaSession) releaseAudio(page)
+                if (page.playingMedia === mediaSession) page.playingMedia = null
+            }
 
-            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) = onPause(session, mediaSession)
+            override fun onMetadata(session: GeckoSession, mediaSession: MediaSession, meta: MediaSession.Metadata) {
+                if (!owns(page) || page.closed) return
+                page.title = meta.title.orEmpty().take(256).ifBlank { "FlowTube playback" }
+                val target = flowTube.audioTarget ?: return
+                if (target.source === session && target.media === mediaSession && target.title != page.title) {
+                    target.title = page.title
+                    flowTube.audioService?.sync()
+                }
+            }
+
+            override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) = onStop(session, mediaSession)
 
             override fun onPositionState(session: GeckoSession, mediaSession: MediaSession, state: MediaSession.PositionState) {
                 if (page.playingMedia === mediaSession && playbackPage === page) {
                     page.position = positionSeconds(state.duration, state.position)
+                }
+                val target = flowTube.audioTarget ?: return
+                if (target.media === mediaSession && target.source === session) {
+                    target.positionMs = if (state.position.isFinite() && state.position >= 0) {
+                        (state.position * 1000).toLong()
+                    } else android.media.session.PlaybackState.PLAYBACK_POSITION_UNKNOWN
+                    target.rate = state.playbackRate.toFloat().takeIf { it.isFinite() } ?: 1f
+                    target.measuredAt = SystemClock.elapsedRealtime()
+                    flowTube.audioService?.publishState(target)
                 }
             }
 
@@ -497,6 +592,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                         if (page.commandAction != "play") clearCommand(page)
                     }
                 }
+                if (flowTube.audioTarget?.source === session &&
+                    (!isVideoPage(url) || (!foreground && videoKey(previous) != videoKey(url)))
+                ) {
+                    if (!foreground) page.playingMedia?.pause()
+                    releaseAudio(page)
+                }
                 page.url = url
                 val pending = page.pendingVideo
                 if (pending != null && pending.id == videoKey(url) &&
@@ -549,6 +650,10 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     }
 
     private fun showPageError(page: BrowserPage, message: String) {
+        if (flowTube.audioTarget?.source === page.session) {
+            page.playingMedia?.pause()
+            releaseAudio(page)
+        }
         cancelPageTimeout(page)
         clearMinimize(page)
         clearCommand(page)
@@ -690,13 +795,22 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun stopBackgroundPlayback() {
+    fun onBackground() {
         foreground = false
-        currentPage?.let {
+        listOfNotNull(currentPage, minimizedPage).forEach {
             clearMinimize(it)
             clearCommand(it)
             it.startPlaybackUntil = 0
         }
+        val page = playbackPage
+        if (!cleared && backgroundPlayback == BackgroundPlayback.AudioOnly && !privateControl && page != null) {
+            val continuing = flowTube.audioTarget?.source === page.session && page.playingMedia != null
+            if (miniplayerOpen) expandMiniplayer()
+            if (!continuing) releaseAudio(page)
+            stopVideoClone(pauseSource = !continuing, sourceVisible = false)
+            return
+        }
+        page?.let(::releaseAudio)
         if (miniplayerOpen) {
             closeMiniplayer()
         } else {
@@ -1047,6 +1161,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     }
 
     private fun resetNavigation(page: BrowserPage) {
+        releaseAudio(page)
         clearMinimize(page)
         clearCommand(page)
         disconnectControls(page)
@@ -1066,6 +1181,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     }
 
     private fun closePage(page: BrowserPage) {
+        releaseAudio(page)
         page.closed = true
         clearMinimize(page)
         clearCommand(page)
@@ -1094,6 +1210,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             "filters" -> filterListsUrl()
             "cosmetic" -> "https://raymondhill.net/ublock/adbox.html"
             "playback" -> "$YOUTUBE/watch?v=aqz-KE-bpKQ"
+            "background" -> "$YOUTUBE/watch?v=nLRL_NcnK-4"
             "control" -> YOUTUBE
             else -> null
         }
@@ -1134,10 +1251,11 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
     }
 
-    override fun onCleared() {
+    fun close() {
+        if (cleared) return
         cleared = true
         cancelStartup()
-        stopBackgroundPlayback()
+        onBackground()
         browseBeforeVideo?.let(::closePage)
         browseBeforeVideo = null
         val page = currentPage
@@ -1157,6 +1275,7 @@ private class BrowserPage(val session: GeckoSession) {
     var playingMedia by mutableStateOf<MediaSession?>(null)
     var canGoBack by mutableStateOf(false)
     var startPlaybackUntil = 0L
+    var title = "FlowTube playback"
     var hasPlayedVideo = false
     var position: Int? = null
     var pendingVideo: YouTubeVideo? = null

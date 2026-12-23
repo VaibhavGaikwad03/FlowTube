@@ -26,9 +26,23 @@ The first device run exposed a null Gecko security host despite the API annotati
 
 ## Architecture
 
-`FlowTubeApplication` owns the process-wide Gecko runtime and extension operations. `BrowserSession` owns each browser page and its native callbacks. It keeps one visible or current page, one retained browse page or minimized media source, and a temporary clone while Gecko supplies the video surface. `MainActivity` owns Android views, PiP entry and actions, chooser intents, and display of the authentication origin. The ViewModel keeps browser ownership through Activity recreation.
+`FlowTubeApplication` owns the process-wide Gecko runtime and extension operations. `BrowserSession` owns each browser page and its native callbacks. It keeps one visible or current page, one retained browse page or minimized media source, and a temporary clone while Gecko supplies the video surface. `MainActivity` owns Android views, PiP entry and actions, chooser intents, and display of the authentication origin. The application retains the browser through Activity recreation. If Android destroys a stopped Activity during audio playback, the browser stays open until the next Activity attaches or playback terminates.
 
 URI and timestamp validation live in `YouTubeVideo.kt`. The content script handles YouTube's DOM and sends high-level commands. The host decides whether the current page may apply each command. Android task state contains only public video destinations and settings state. Gecko continues to own cookies and account sessions inside the app profile.
+
+## Background audio review
+
+The previous Activity stop path explicitly paused inline playback or closed the minimized source. The media delegate rejected every play event while stopped. Audio-only mode now authorizes continuation for one source that reported playback while the Activity was visible. It releases the clone, marks the original session inactive and leaves Gecko in control of the media element. Reattachment uses the same session and profile. Paused sources receive no play request. Android PiP entry depends on the preference and the source's playing state.
+
+All background modes use GeckoView's mobile user agent and viewport. Selecting Audio only can give Android media controls to the source that is already playing. Selecting Off or PiP releases that ownership. The watch page stays open across mode changes.
+
+A non-exported, non-sticky media playback service publishes a framework MediaSession and MediaStyle notification. Notification intents identify a particular playback target. Android and headset transport actions control its Gecko MediaSession. Gecko supplies state, title and available position. The service requests audio focus after entering the foreground. A paused transport expires after one minute. Closing the source, content-process failure, Stop and task removal release the transport.
+
+If the playback target disappears before Android delivers the foreground start, the service still calls `startForeground()` with a temporary notification and shuts down once Android has delivered the last queued start. The canceled start creates no media session or audio focus request. The mode-switch and content-exit tests check that both the service and its notification are gone. [Android foreground service troubleshooting](https://developer.android.com/develop/background-work/services/fgs/troubleshooting#internal-exception-foregroundservicedidnotstartintimeexception)
+
+The manifest declares `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_MEDIA_PLAYBACK` with service type `mediaPlayback`. FlowTube requests the service while the Activity is visible. Media-session notifications qualify for the Android 13 notification permission exemption. Gecko receives a high priority hint for the owned session and returns to default priority on release. The minimum remains API 26. [Foreground service launch](https://developer.android.com/develop/background-work/services/fgs/launch) · [Service types](https://developer.android.com/develop/background-work/services/fgs/service-types#media) · [Notification exemption](https://developer.android.com/develop/ui/views/notifications/notification-permission#media-sessions) · [Android audio focus](https://developer.android.com/media/optimize/audio-focus)
+
+Mozilla reproduced mobile YouTube removing the media source when Firefox goes into the background. FlowTube's existing controls extension uses the Page Visibility approach from Mozilla's background-play add-on. The top-level mobile video page sees a visible document while its Gecko session owns the Android Audio only transport. Other modes and browsing pages see the actual visibility state. FlowTube clears the override on release, port disconnect or page exit. Gecko keeps its real inactive state in the background. Continued playback depends on YouTube's player behavior. [Mozilla investigation](https://bugzilla.mozilla.org/show_bug.cgi?id=2017451) · [Mozilla add-on approach](https://github.com/mozilla/video-bg-play) · [Device evidence](DEVICE_TESTING.md#background-audio)
 
 ## Security and release inputs
 
@@ -49,16 +63,16 @@ node --test app/src/test/js/controls.test.cjs
 .\gradlew.bat :app:assembleDebugAndroidTest
 ```
 
-The Android suite uses real Gecko sessions. It injects location, offline and content-exit callbacks to exercise the native integration without requiring an actual outage or crash. It covers Activity recreation, stale callbacks, cleanup, network retry, rapid shares, paused miniplayer transitions, and authentication origin display. See [the device guide](DEVICE_TESTING.md) for installing and running the suite.
+The Android suite uses real Gecko sessions. It injects location, offline and content-exit callbacks to exercise the native integration without requiring an actual outage or crash. It also plays a local WAV in Gecko to exercise the Android notification, continued playback in Settings, transport controls, and audio focus. See [the device guide](DEVICE_TESTING.md) for installing and running the suite.
 
 | Check | Observed result |
 | --- | --- |
 | Kotlin/JVM | Five tests passed for supported and malformed links, timestamp precedence and overflow, origin policies, and finite media positions. |
-| JavaScript | Five tests passed for bounded reconnect, stale acknowledgements, next-video URL selection, and navigation fallback timing. |
-| Android on ARM64, API 37 | All five instrumentation tests passed on the connected phone with Guava 33.7.2-android. |
-| Android on x86-64, API 36 | All five instrumentation tests passed on a fresh emulator with Guava 33.7.2-android. The miniplayer test runs independently of dashboard load timing. |
-| Live playback on ARM64, API 37 | The first milestone loaded Big Buck Bunny and started unmuted media audio. Android reported a pinned FlowTube task after Home, with media audio continuing in PiP. |
-| Local APKs and lint | Debug and release built for both architectures. Both debug APK signatures and both unsigned release APKs' 16 KB ZIP alignment verified. Debug and release lint each reported zero errors, eight warnings and one hint. |
+| JavaScript | Six tests passed for scoping the mobile visibility override, bounded reconnect, stale acknowledgements, next-video URL selection, and navigation fallback timing. |
+| Android on ARM64, API 37 | All eight instrumentation tests passed on the V2515, including rapid playback-mode changes and cleanup after a simulated Gecko content-process crash. |
+| Android on x86-64, API 36 | All five tests from the first milestone passed on a fresh emulator. |
+| Live playback on ARM64, API 37 | Mobile YouTube played for over 15 minutes in Audio only, first with Android Settings in front and then with the screen off. Each sample showed one unmuted stream and no PiP. Android's Pause command worked while the screen was off. |
+| Local APKs and lint | Debug and release built for both architectures. Both debug APK signatures and both unsigned release APKs' 16 KB ZIP alignment verified. Debug and release lint each reported zero errors, nine warnings and one hint. |
 | Local reproducibility | Both unsigned release APKs had matching SHA-256 values across two clean Windows builds with the Gradle build cache disabled. Gradle resolved the patched Guava Android variant on the release runtime classpath. |
 | GitHub Actions | The first milestone completed the Ubuntu build, test, lint, clean rebuild comparison, and unsigned APK artifact upload. |
 

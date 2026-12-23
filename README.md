@@ -18,7 +18,7 @@ The **v0.4.0-preview.2** release runs on ARM64 phones with Android 8.0 or later.
 
 ## What you can do
 
-- **Browse with ad blocking.** FlowTube opens the mobile YouTube site in GeckoView with uBlock Origin already enabled. Swipe down from the top of Home to refresh the feed.
+- **Browse with ad blocking.** FlowTube opens YouTube in GeckoView with uBlock Origin already enabled. Swipe down from the top of mobile YouTube Home to refresh the feed.
 - **Keep watching while you browse.** Press Back or swipe down on an inline long video to open the miniplayer. Tap it to expand or use its playback controls. Vertical swipes in Shorts move between reels.
 - **Watch over other apps.** Press Home during playback to open Android picture-in-picture on supported devices. Tap the floating player for playback controls and, when available, previous and next video controls.
 - **Open links directly.** Use **Share → FlowTube** for YouTube videos, Shorts, and live streams. Shared timestamps carry over to playback.
@@ -26,6 +26,12 @@ The **v0.4.0-preview.2** release runs on ARM64 phones with Android 8.0 or later.
 - **Go fullscreen.** Wide videos switch to landscape in fullscreen. Press Back to return to your previous orientation.
 
 Long-press the FlowTube launcher icon and choose **Settings → Filter lists** to manage uBlock Origin. To try signing in, open **You → Sign in** in the embedded site. Google can restrict sign-in inside embedded browsers. [Google OAuth policies](https://developers.google.com/identity/protocols/oauth2/policies)
+
+### Background playback in source builds
+
+Long-press the launcher icon, open **Settings**, and choose **Background playback**. All three modes use mobile YouTube. **Picture-in-Picture** is the default. **Audio only** keeps an already-playing video audible in the background and offers Android media controls without a floating window. Switching modes keeps the current page open. The Android media Stop control ends the listening session. [Device results](docs/DEVICE_TESTING.md#background-audio)
+
+Mobile YouTube played for over 15 minutes on the tested Android 17 phone, first behind Android Settings and then with the screen off. Android's media Pause command worked while the screen was off. [Device results](docs/DEVICE_TESTING.md#background-audio)
 
 ### YouTube link picker
 

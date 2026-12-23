@@ -2,7 +2,7 @@
 
 ## Verify Phase 1 on a phone
 
-Use an ARM64 Android device with internet access, USB debugging enabled and the Android SDK platform tools on your PATH. Run these commands with one device connected, or add `-s SERIAL` after `adb`.
+Use an ARM64 Android device with internet access, USB debugging enabled and the Android SDK platform tools on your PATH. Select Off or Picture-in-Picture for the mobile YouTube checks. Run these commands with one device connected, or add `-s SERIAL` after `adb`.
 
 ```sh
 adb devices -l
@@ -32,6 +32,35 @@ The `phase1` intents are available in the debug build. The app presents the site
 7. Scroll YouTube Home or search results and open one of the visible videos. Press **Back** during inline portrait playback. Check that the same items are visible at the same scroll position and the video keeps playing. Pause using the button on the video, tap the video to expand it, then swipe down. Check that the paused miniplayer shows the same frame without audio. Open a video directly and minimize it before starting playback. Check that its thumbnail appears over YouTube Home, **Play** starts it there, and **Close** dismisses it and stops audio.
 8. Press **Home** during playback from the watch page or in-app miniplayer, then tap the Android PiP window. Check **Pause** and **Play**, skip to another video with **Next**, and return to the prior video with **Previous**. Expand and close using Android's buttons.
 9. Open a Short from YouTube Home. Swipe up and down on the video to move between reels. Press **Back** and confirm that navigation returns to the feed without opening the miniplayer.
+
+## Background audio
+
+Long-press FlowTube and open **Settings → Background playback**. Use a public video longer than 15 minutes and record its starting position, app PID and active unmuted output. Select **Audio only**, play the video, press Home and open Android Settings. Record the active stream count for FlowTube's UID and the media session state periodically. After at least 15 minutes, verify elapsed position and the original video on return.
+
+On a debug build, launch the long test video with `adb shell am start -S -n org.flowtube.android/.MainActivity --es phase2 background`. Confirm that the mobile player is visible before leaving FlowTube. Switch to Off and PiP separately and check that the same mobile page remains open.
+
+```sh
+adb shell dumpsys media_session
+adb shell dumpsys audio
+adb shell dumpsys activity services org.flowtube.android
+adb shell dumpsys activity activities
+```
+
+Repeat with a paused video, the in-app miniplayer and both other background modes. Exercise notification and headset controls, Stop, a competing audio app, a call, disconnecting the active route, removing the task and interrupting the network. Check that Stop removes the service and focus gain leaves manually paused media paused. Record the device and YouTube account eligibility for each run.
+
+**Observed on V2515, ARM64, API 37.** Harvard CS50’s Introduction to Programming with Python produced one started, unmuted FlowTube output and a playing Android media session with the course title. On Home or switching to Settings, audio ended within seconds. A diagnostic build recorded the document becoming hidden and Gecko reporting Stop six milliseconds later. FlowTube still owned the playing source at Activity stop. Raising the Gecko session priority produced the same outcome. The 15-minute YouTube continuation criterion failed. Account eligibility was not established. [Test video](https://www.youtube.com/watch?v=nLRL_NcnK-4)
+
+**Mobile YouTube retest after the service startup fix.** Big Buck Bunny produced one started, unmuted stream in the original Audio only implementation. After pressing Home and opening Settings, the stream, Android media session and service were gone by the first sample at two seconds. FlowTube kept the same process and returned to the watch page without starting playback. In PiP, the same video kept one unmuted stream with the FlowTube task pinned over Settings at the three-second check. All eight instrumentation tests passed, including both tests that previously crashed when playback ended before service startup. [Test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ) · [Mozilla investigation](https://bugzilla.mozilla.org/show_bug.cgi?id=2017451#c9)
+
+**Desktop site prototype on V2515, ARM64, API 37.** Harvard CS50’s Python course played for 15 minutes with Android Settings in front and no PiP. The prototype opened YouTube’s desktop layout. FlowTube now uses the mobile site in Audio only. [Test video](https://www.youtube.com/watch?v=nLRL_NcnK-4)
+
+**Mobile YouTube with the visibility override on V2515, ARM64, API 37.** Harvard CS50’s Python course played for over 15 minutes in Audio only. Android Settings was in front for about 10 minutes and the screen then timed out. Each sample showed one started, unmuted FlowTube stream, the same app process and media service, and no PiP task. Android's media Pause command worked with the screen off. The reported position advanced from 15:05 to 30:15. On return, the same mobile watch page remained open when switching among all three modes. All eight instrumentation tests passed on the same build. [Test video](https://www.youtube.com/watch?v=nLRL_NcnK-4)
+
+The instrumentation control loads a local looping WAV into a real Gecko media element, recreates the Activity, opens Android Settings and checks the notification token and playback state. It then controls that element through Android and exercises focus loss, gain and cleanup. A 60-second background run passed on the V2515, with one started, unmuted FlowTube stream at each of three system audio samples. The optional duration argument extends the background interval.
+
+```sh
+adb shell am instrument -w -e class org.flowtube.android.BackgroundAudioTest -e backgroundMs 900000 org.flowtube.android.test/androidx.test.runner.AndroidJUnitRunner
+```
 
 ## Verify sharing on a phone
 

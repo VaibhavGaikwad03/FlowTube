@@ -1,8 +1,9 @@
 package org.flowtube.android
 
+import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.Intent
 import android.os.SystemClock
-import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -13,6 +14,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebRequestError
 
 class BrowserSessionTest {
@@ -120,6 +122,116 @@ class BrowserSessionTest {
         }
     }
 
+    @Test
+    fun aParkedPageCannotTakeAudioOwnershipAndACrashRevokesTheTransport() {
+        launch().use { scenario ->
+            val video = awaitSession(scenario)
+            scenario.onActivity { activity ->
+                val browser = browser(activity)
+                val app = activity.application as FlowTubeApplication
+                val previous = browser.backgroundPlayback
+                try {
+                    browser.selectBackgroundPlayback(BackgroundPlayback.AudioOnly)
+                    simulateVideoLocation(video)
+                    browser.navigateBack(allowMiniplayer = true)
+                    assertTrue(browser.miniplayerOpen)
+                    val browse = requireNotNull(browser.session)
+                    val unwanted = RecordingMedia(browse)
+                    browse.mediaSessionDelegate!!.onPlay(browse, unwanted)
+                    assertEquals(1, unwanted.pauses)
+                    assertNull(app.audioTarget)
+
+                    browser.expandMiniplayer()
+                    val playing = RecordingMedia(video)
+                    video.mediaSessionDelegate!!.onPlay(video, playing)
+                    assertSame(playing, app.audioTarget?.media)
+                    browser.onBackground()
+                    assertEquals(0, playing.pauses)
+                    assertFalse(browser.canStartPictureInPicture)
+                    val late = requireNotNull(video.mediaSessionDelegate)
+                    video.contentDelegate!!.onCrash(video)
+                    assertNull(app.audioTarget)
+                    late.onPlay(video, playing)
+                    assertNull(app.audioTarget)
+                    assertNull(browser.session)
+                    browser.onForeground()
+                    browser.retry()
+                } finally {
+                    browser.selectBackgroundPlayback(previous)
+                }
+            }
+            assertNotSame(video, awaitSession(scenario))
+            awaitAudioServiceStopped(scenario)
+        }
+    }
+
+    @Test
+    fun changingModesWhilePlayingKeepsOneSourceAndPausedAudioCannotStartOnHome() {
+        launch().use { scenario ->
+            val video = awaitSession(scenario)
+            scenario.onActivity { activity ->
+                val browser = browser(activity)
+                val app = activity.application as FlowTubeApplication
+                val previous = browser.backgroundPlayback
+                val media = RecordingMedia(video)
+                try {
+                    simulateVideoLocation(video)
+                    browser.selectBackgroundPlayback(BackgroundPlayback.PictureInPicture)
+                    val delegate = requireNotNull(video.mediaSessionDelegate)
+                    delegate.onPlay(video, media)
+                    assertTrue(browser.canStartPictureInPicture)
+                    browser.selectBackgroundPlayback(BackgroundPlayback.AudioOnly)
+                    assertEquals(GeckoSessionSettings.USER_AGENT_MODE_MOBILE, video.settings.userAgentMode)
+                    assertEquals(GeckoSessionSettings.VIEWPORT_MODE_MOBILE, video.settings.viewportMode)
+                    assertTrue(browser.playbackPlaying)
+                    assertSame(video, browser.session)
+                    assertSame(media, app.audioTarget?.media)
+                    assertFalse(browser.canStartPictureInPicture)
+                    browser.selectBackgroundPlayback(BackgroundPlayback.Off)
+                    assertEquals(GeckoSessionSettings.USER_AGENT_MODE_MOBILE, video.settings.userAgentMode)
+                    assertEquals(GeckoSessionSettings.VIEWPORT_MODE_MOBILE, video.settings.viewportMode)
+                    assertNull(app.audioTarget)
+                    assertFalse(browser.canStartPictureInPicture)
+                    browser.selectBackgroundPlayback(BackgroundPlayback.AudioOnly)
+                    delegate.onPlay(video, media)
+                    delegate.onPause(video, media)
+                    browser.onBackground()
+                    assertNull(app.audioTarget)
+                    val pauses = media.pauses
+                    delegate.onPlay(video, media)
+                    assertEquals(pauses + 1, media.pauses)
+                    browser.onForeground()
+                    assertEquals(0, media.plays)
+                    assertSame(video, browser.session)
+                    browser.selectBackgroundPlayback(BackgroundPlayback.PictureInPicture)
+                    assertEquals(GeckoSessionSettings.USER_AGENT_MODE_MOBILE, video.settings.userAgentMode)
+                } finally {
+                    browser.selectBackgroundPlayback(previous)
+                }
+            }
+            awaitAudioServiceStopped(scenario)
+        }
+    }
+
+    @Suppress("DEPRECATION") // Android still reports running services owned by the calling app.
+    private fun awaitAudioServiceStopped(scenario: ActivityScenario<MainActivity>) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val activityManager = context.getSystemService(ActivityManager::class.java)
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        await(scenario) {
+            val running = activityManager.getRunningServices(Int.MAX_VALUE)
+                .any { it.service.className == AudioPlaybackService::class.java.name }
+            !running && notificationManager.activeNotifications.none { it.notification.channelId == "playback" }
+        }
+    }
+
+    private class RecordingMedia(session: GeckoSession) : org.mozilla.geckoview.MediaSession(session) {
+        var plays = 0
+        var pauses = 0
+        override fun play() { plays++ }
+        override fun pause() { pauses++ }
+    }
+
     private fun simulateVideoLocation(session: GeckoSession) {
         requireNotNull(session.navigationDelegate).onLocationChange(
             session, "$YOUTUBE/watch?v=aqz-KE-bpKQ", emptyList(), false,
@@ -132,7 +244,7 @@ class BrowserSessionTest {
         return ActivityScenario.launch(intent)
     }
 
-    private fun browser(activity: MainActivity) = ViewModelProvider(activity)[BrowserSession::class.java]
+    private fun browser(activity: MainActivity) = activity.browser
 
     private fun awaitSession(scenario: ActivityScenario<MainActivity>): GeckoSession {
         var session: GeckoSession? = null

@@ -1,7 +1,10 @@
 package org.flowtube.android
 
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
@@ -16,6 +19,43 @@ private const val YOUTUBE_CONTROLS_ASSET = "resource://android/assets/youtube-co
 internal const val LOG_TAG = "FlowTube"
 
 class FlowTubeApplication : Application() {
+    private var browser: BrowserSession? = null
+    private var retainedForAudio = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    internal fun attachBrowser(): BrowserSession {
+        retainedForAudio = false
+        return browser ?: BrowserSession(this).also { browser = it }
+    }
+
+    internal fun detachBrowser(changingConfiguration: Boolean, finishing: Boolean) {
+        if (changingConfiguration) return
+        retainedForAudio = !finishing && audioTarget != null
+        if (!retainedForAudio) closeBrowser()
+    }
+
+    private fun closeBrowser() {
+        retainedForAudio = false
+        val detached = browser
+        browser = null
+        detached?.close()
+    }
+
+    internal var audioTarget: AudioTarget? = null
+        set(value) {
+            if (field === value) return
+            val previous = field?.source
+            previous?.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+            field = value
+            value?.source?.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            browser?.onAudioTargetChanged(previous, value?.source)
+            if (value == null && retainedForAudio) mainHandler.post {
+                // Let the Gecko callback finish before closing its session.
+                if (retainedForAudio && audioTarget == null) closeBrowser()
+            }
+        }
+    internal var audioService: AudioPlaybackService? = null
+
     internal val runtime by lazy {
         val settings = GeckoRuntimeSettings.Builder()
             .allowInsecureConnections(GeckoRuntimeSettings.HTTPS_ONLY)
