@@ -26,7 +26,7 @@ The `phase1` intents are available in the debug build. The app presents the site
 1. Start FlowTube normally. Run `adb shell am start -n org.flowtube.android/.MainActivity --es phase2 playback` in the debug build to open the fixed *Big Buck Bunny* test page.
 2. Turn off auto-rotate with the phone in portrait. Tap **Play**, then enter fullscreen through the player. Check that the video switches to landscape and keeps playing. Press Android Back once to return to the portrait inline player.
 3. Pause playback, press Home, and reopen FlowTube from the launcher. The watch page should remain, with no floating player or background audio.
-4. To check Android task restoration in a debuggable build, start from the watch page, press Home, and run `adb shell pidof org.flowtube.android`. Replace `PID` in `adb shell run-as org.flowtube.android kill -9 PID` with the main process ID. Reopen FlowTube from the launcher. The watch page should reopen under a new process. The browser history and current playback position belong to the original live session.
+4. To check Android task restoration in a debuggable build, seek to a known point on a watch page, pause, press Home, and run `adb shell pidof org.flowtube.android`. Replace `PID` in `adb shell run-as org.flowtube.android kill -9 PID` with the main process ID. Reopen FlowTube from the launcher. Check that the watch page reopens under a new process and offers the last reported position. Browser history belongs to the original live session.
 5. Press Home during inline playback and confirm that the floating player shows moving video with audio. Expand it to return to inline playback. Repeat from fullscreen and check that the whole frame fits the floating window at its default size and after resizing. Expand to return to fullscreen, then enter PiP again and close the window to check that audio stops. Repeat with a vertical video that supports fullscreen.
 6. Check the FlowTube launcher shortcut. Open **Filter lists**, check that the uBlock Origin dashboard loaded, and press Back. `adb logcat -d -s FlowTube` shows extension startup and content-process failures. Debug builds also log fullscreen and picture-in-picture transitions.
 7. Scroll YouTube Home or search results and open one of the visible videos. Press **Back** during inline portrait playback. Check that the same items are visible at the same scroll position and the video keeps playing. Pause using the button on the video, tap the video to expand it, then swipe down. Check that the paused miniplayer shows the same frame without audio. Open a video directly and minimize it before starting playback. Check that its thumbnail appears over YouTube Home, **Play** starts it there, and **Close** dismisses it and stops audio.
@@ -38,6 +38,19 @@ The `phase1` intents are available in the debug build. The app presents the site
 1. With FlowTube closed, share `https://youtu.be/aqz-KE-bpKQ?t=90` from another app and select **FlowTube**. Play the video and check that it starts at 1:30.
 2. Pause playback and press Home to leave FlowTube running in the background, then share a second video using a YouTube watch URL with `t=1m5s`. Check that the app opens that video at 1:05. Use Android Back to return to the preceding page.
 3. Share text without a YouTube video link. Check that FlowTube shows a prompt to share a YouTube video link and keeps the current page.
+
+## Run the Android regression suite
+
+Build the debug APK and the instrumentation APK. Use the ARM64 debug APK on a phone and the x86-64 debug APK on an x86-64 emulator. Select the target with `adb -s SERIAL` if multiple devices are connected.
+
+```sh
+./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell am instrument -w org.flowtube.android.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The suite opens FlowTube and exercises Gecko session recovery and browser UI state. See the [code audit](CODE_AUDIT.md) for executed results and live playback checks.
 
 ## Playback and lifecycle results
 

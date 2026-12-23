@@ -46,6 +46,11 @@ android {
 }
 
 dependencies {
+    constraints {
+        implementation("com.google.guava:guava:33.7.2-android") {
+            because("Fixes CVE-2026-102554 in Guava brought in by Media3")
+        }
+    }
     // GeckoView 163 fixes cropping in the default-size picture-in-picture window.
     implementation("org.mozilla.geckoview:geckoview-beta:163.0.20261221090540")
     implementation("androidx.activity:activity-compose:1.10.1")

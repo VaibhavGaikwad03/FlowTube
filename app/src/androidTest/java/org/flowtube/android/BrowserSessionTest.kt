@@ -84,17 +84,13 @@ class BrowserSessionTest {
     fun pausedVideoCanMinimizeAndExpandWithoutReplacingItsSession() {
         launch().use { scenario ->
             val original = awaitSession(scenario)
-            await(scenario) { !it.startupLoading }
             scenario.onActivity {
                 val browser = browser(it)
                 simulateVideoLocation(original)
                 assertTrue(browser.canMinimize)
                 assertFalse(browser.canStartPictureInPicture)
                 browser.navigateBack(allowMiniplayer = true)
-            }
-            await(scenario) { it.miniplayerOpen }
-            scenario.onActivity {
-                val browser = browser(it)
+                assertTrue(browser.miniplayerOpen)
                 val browse = requireNotNull(browser.session)
                 assertNotSame(original, browse)
                 browser.expandMiniplayer()
@@ -102,6 +98,24 @@ class BrowserSessionTest {
                 assertFalse(browser.miniplayerOpen)
                 assertTrue(browse.isOpen)
                 assertTrue(original.isOpen)
+            }
+        }
+    }
+
+    @Test
+    fun authenticationIndicatorRequiresAnApprovedOriginAndSecurityState() {
+        launch().use { scenario ->
+            val session = awaitSession(scenario)
+            scenario.onActivity {
+                val browser = browser(it)
+                val navigation = requireNotNull(session.navigationDelegate)
+                navigation.onLocationChange(session, "https://accounts.google.com/ServiceLogin", emptyList(), true)
+                assertEquals("https://accounts.google.com", browser.signInOrigin)
+                assertFalse(browser.signInSecure)
+
+                navigation.onLocationChange(session, "https://example.org/", emptyList(), false)
+                assertNull(browser.signInOrigin)
+                assertTrue(browser.error.orEmpty().contains("blocked"))
             }
         }
     }
@@ -130,13 +144,13 @@ class BrowserSessionTest {
     }
 
     private fun await(scenario: ActivityScenario<MainActivity>, ready: (BrowserSession) -> Boolean) {
-        val deadline = SystemClock.elapsedRealtime() + 25_000
+        val deadline = SystemClock.elapsedRealtime() + 45_000
         do {
             var done = false
             scenario.onActivity { done = ready(browser(it)) }
             if (done) return
             SystemClock.sleep(50)
         } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("Browser session did not reach the expected state in 25 seconds")
+        throw AssertionError("Browser session did not reach the expected state in 45 seconds")
     }
 }

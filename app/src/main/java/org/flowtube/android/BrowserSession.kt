@@ -35,6 +35,7 @@ private const val MAX_VIDEO_HISTORY = 32
 internal class BrowserSession(application: Application) : AndroidViewModel(application) {
     private val flowTube = application as FlowTubeApplication
     private var blocker by mutableStateOf<WebExtension?>(null)
+    private var startupAttempt: Any? = null
     private var startupTimeout: Runnable? = null
     private var cleared = false
     private var testPage: String? = null
@@ -116,7 +117,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = if (privateControl) null else pendingSharedVideo?.playbackUrl
 
     fun start(initialTestPage: String?, restored: YouTubeVideo?, sharedVideo: YouTubeVideo? = null) {
-        if (startupTimeout != null || session != null || cleared) return
+        if (startupAttempt != null || session != null || cleared) return
         startupLoading = true
         error = null
         testPage = initialTestPage
@@ -124,14 +125,14 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         restoredVideo = restored?.takeUnless { privateControl }
         if (sharedVideo != null) pendingSharedVideo = sharedVideo
         blocker = null
+        val attempt = Any()
+        startupAttempt = attempt
+        armStartupTimeout(attempt)
         val owner = WeakReference(this)
-        val timeout = Runnable { owner.get()?.failStartup("Browser extensions took too long to start.") }
-        startupTimeout = timeout
-        mainHandler.postDelayed(timeout, STARTUP_TIMEOUT_MS)
         try {
             flowTube.prepareBlocker().accept(
-                { owner.get()?.blockerReady(timeout, it) },
-                { owner.get()?.takeIf { it.startupTimeout === timeout }?.failStartup("uBlock Origin could not start.") },
+                { owner.get()?.blockerReady(attempt, it) },
+                { owner.get()?.takeIf { it.startupAttempt === attempt }?.failStartup("uBlock Origin could not start.") },
             )
         } catch (failure: RuntimeException) {
             Log.e(LOG_TAG, "Browser initialization failed (${failure.javaClass.simpleName})")
@@ -139,8 +140,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         }
     }
 
-    private fun blockerReady(attempt: Runnable, extension: WebExtension?) {
-        if (startupTimeout !== attempt) return
+    private fun blockerReady(attempt: Any, extension: WebExtension?) {
+        if (startupAttempt !== attempt) return
         if (extension == null) {
             failStartup("uBlock Origin could not start.")
             return
@@ -160,18 +161,34 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         }
         result.accept(
             { controls ->
-                owner.get()?.takeIf { it.startupTimeout === attempt }?.let {
+                owner.get()?.takeIf { it.startupAttempt === attempt }?.let {
                     if (controls == null) it.failStartup("YouTube controls could not start.")
                     else it.finishStarting(controls)
                 }
             },
-            { owner.get()?.takeIf { it.startupTimeout === attempt }?.failStartup("YouTube controls could not start.") },
+            { owner.get()?.takeIf { it.startupAttempt === attempt }?.failStartup("YouTube controls could not start.") },
         )
+    }
+
+    private fun armStartupTimeout(attempt: Any) {
+        startupTimeout?.let(mainHandler::removeCallbacks)
+        val timeout = Runnable {
+            if (startupAttempt === attempt) {
+                // The runtime still owns the installation. A late result can finish this attempt.
+                startupTimeout = null
+                error = "Browser extensions took too long to start."
+                startupLoading = false
+                Log.w(LOG_TAG, "Browser extensions took too long to start")
+            }
+        }
+        startupTimeout = timeout
+        mainHandler.postDelayed(timeout, STARTUP_TIMEOUT_MS)
     }
 
     private fun cancelStartup() {
         startupTimeout?.let(mainHandler::removeCallbacks)
         startupTimeout = null
+        startupAttempt = null
     }
 
     private fun failStartup(message: String) {
@@ -183,6 +200,8 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     private fun finishStarting(controls: WebExtension?) {
         cancelStartup()
+        error = null
+        startupLoading = true
         youtubeControls = controls
         try {
             openSession()
@@ -418,7 +437,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                     return GeckoResult.deny()
                 }
                 if (currentPage === page && request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW &&
-                    authenticationHost(url) != null
+                    (authenticationHost(url) != null || request.hasUserGesture)
                 ) {
                     newSession.loadUri(url)
                     return GeckoResult.deny()
@@ -454,6 +473,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 if (url != null && url != "about:blank" && !canEmbed(url)) {
                     if (currentPage === page) {
                         page.url = null
+                        page.failedUrl = YOUTUBE
                         showPageError(page, "FlowTube blocked a page outside YouTube.")
                         session.stop()
                     }
@@ -479,7 +499,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 }
                 page.url = url
                 val pending = page.pendingVideo
-                if (pending != null && pending.id == videoKey(url)) {
+                if (pending != null && pending.id == videoKey(url) &&
+                    pending.shorts == (controlsUri(url)?.rawPath?.startsWith("/shorts/") == true)
+                ) {
                     page.requestedStartSeconds = pending.startSeconds
                     page.pendingVideo = null
                 } else if (hasUserGesture) {
@@ -539,7 +561,14 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     fun retry() {
         val page = currentPage
         if (page == null) {
-            start(testPage, restoredVideo)
+            val attempt = startupAttempt
+            if (attempt == null) {
+                start(testPage, restoredVideo)
+            } else if (startupTimeout == null) {
+                error = null
+                startupLoading = true
+                armStartupTimeout(attempt)
+            }
             return
         }
         val retryUrl = page.failedUrl

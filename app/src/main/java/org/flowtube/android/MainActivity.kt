@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var browser: BrowserSession
     private var settingsOpen by mutableStateOf(false)
     private var inPictureInPicture by mutableStateOf(false)
+    private var pictureInPictureUnavailable = false
     private val browserViewId = View.generateViewId()
     private val supportsPictureInPicture by lazy {
         packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -140,6 +141,7 @@ class MainActivity : ComponentActivity() {
         browser.openExternalLink = ::openExternalLink
         browser.notice = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
         browser.dismissAndroidPictureInPicture = {
+            pictureInPictureUnavailable = true
             if (isInPictureInPictureMode) moveTaskToBack(true)
         }
         inPictureInPicture = isInPictureInPictureMode
@@ -316,7 +318,7 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (BuildConfig.DEBUG) Log.d(LOG_TAG, "Picture-in-picture active=$isInPictureInPictureMode")
         if (isInPictureInPictureMode) {
-            showPictureInPicture()
+            if (pictureInPictureUnavailable) moveTaskToBack(true) else showPictureInPicture()
         } else {
             inPictureInPicture = false
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) restoreBrowserFromPictureInPicture()
@@ -382,6 +384,7 @@ class MainActivity : ComponentActivity() {
 
     private fun restoreBrowserFromPictureInPicture() {
         inPictureInPicture = false
+        pictureInPictureUnavailable = false
         browser.leavePictureInPicture()
     }
 
