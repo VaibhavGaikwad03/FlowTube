@@ -21,15 +21,23 @@ class FlowTubeApplication : Application() {
             .allowInsecureConnections(GeckoRuntimeSettings.HTTPS_ONLY)
             .remoteDebuggingEnabled(false)
             .aboutConfigEnabled(false)
-            .debugLogging(BuildConfig.DEBUG)
             .build()
         GeckoRuntime.create(this, settings)
     }
 
     private var pending: GeckoResult<WebExtension>? = null
 
-    internal val youtubeControls by lazy {
-        runtime.webExtensionController.ensureBuiltIn(YOUTUBE_CONTROLS_ASSET, YOUTUBE_CONTROLS_ID)
+    private var controls: GeckoResult<WebExtension>? = null
+
+    internal fun prepareControls(): GeckoResult<WebExtension> {
+        controls?.let { return it }
+        val result = runtime.webExtensionController.ensureBuiltIn(YOUTUBE_CONTROLS_ASSET, YOUTUBE_CONTROLS_ID)
+        controls = result
+        result.accept(
+            { if (it == null) controls = null },
+            { controls = null },
+        )
+        return result
     }
 
     internal fun prepareBlocker(): GeckoResult<WebExtension> {
@@ -47,9 +55,6 @@ class FlowTubeApplication : Application() {
                     extension.metaData.version == UBLOCK_VERSION &&
                     dataCollectionPermissions.all { it == "none" }
                 Log.i(LOG_TAG, "uBlock Origin install prompt accepted=$allow")
-                if (BuildConfig.DEBUG) {
-                    Log.d(LOG_TAG, "Permissions=${permissions.joinToString()} Origins=${origins.joinToString()}")
-                }
                 return GeckoResult.fromValue(WebExtension.PermissionPromptResponse(allow, false, false))
             }
         })
@@ -95,7 +100,7 @@ class FlowTubeApplication : Application() {
 
     private fun isOlderThanBundled(installedVersion: String): Boolean {
         if (installedVersion == UBLOCK_VERSION) return false
-        val installed = installedVersion.split('.').map(String::toInt)
+        val installed = installedVersion.split('.').map { it.toIntOrNull() ?: return true }
         val bundled = UBLOCK_VERSION.split('.').map(String::toInt)
         for (index in 0 until maxOf(installed.size, bundled.size)) {
             val current = installed.getOrElse(index) { 0 }

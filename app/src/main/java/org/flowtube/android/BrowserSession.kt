@@ -3,7 +3,6 @@ package org.flowtube.android
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.RectF
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -23,12 +22,20 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.PictureInPictureController
 import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebRequestError
+import java.lang.ref.WeakReference
+
+private const val STARTUP_TIMEOUT_MS = 20_000L
+private const val PAGE_TIMEOUT_MS = 25_000L
+private const val PLAYBACK_TIMEOUT_MS = 10_000L
+private const val BRIDGE_NAME = "youtubeControls"
+private const val MAX_VIDEO_HISTORY = 32
 
 @OptIn(ExperimentalGeckoViewApi::class)
 internal class BrowserSession(application: Application) : AndroidViewModel(application) {
     private val flowTube = application as FlowTubeApplication
     private var blocker by mutableStateOf<WebExtension?>(null)
-    private var starting = false
+    private var startupTimeout: Runnable? = null
     private var cleared = false
     private var testPage: String? = null
     private var privateControl = false
@@ -39,9 +46,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private var minimizedPage by mutableStateOf<BrowserPage?>(null)
     private var pendingPictureInPicture: ((String, PictureInPictureController.VideoDetails) -> Unit)? = null
     private var dismissPictureInPicture: (() -> Unit)? = null
-    private var pictureInPictureUnavailable: (() -> Unit)? = null
+    private var androidPictureInPicture = false
     private var pictureInPictureTrackChange: Runnable? = null
+    private var cloneTimeout: Runnable? = null
+    private var cloneSource: BrowserPage? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var foreground = false
 
     var pictureInPicture by mutableStateOf<PictureInPicturePlayback?>(null)
         private set
@@ -49,6 +59,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         private set
     var capturePlayerPreview: ((RectF) -> GeckoResult<Bitmap>?)? = null
     var launchSharesheet: ((text: String, title: String?) -> Boolean)? = null
+    var openExternalLink: ((String) -> Boolean)? = null
+    var notice: ((String) -> Unit)? = null
+    var dismissAndroidPictureInPicture: (() -> Unit)? = null
 
     val session: GeckoSession?
         get() = currentPage?.session
@@ -58,6 +71,10 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = playbackPage?.playingMedia != null
     val canControlPlayback: Boolean
         get() = playbackPage?.let { isVideoPage(it.url) && it.controlsPort != null } == true
+    val signInOrigin: String?
+        get() = authenticationHost(currentPage?.url)?.let { "https://$it" }
+    val signInSecure: Boolean
+        get() = currentPage?.secureHost == authenticationHost(currentPage?.url) && signInOrigin != null
     var error by mutableStateOf<String?>(null)
         private set
     var startupLoading by mutableStateOf(true)
@@ -68,14 +85,15 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         private set
     val canGoBack: Boolean
         get() = browseBeforeVideo != null || currentPage?.canGoBack == true
-    private var restoredVideoId: String? = null
-    val videoId: String?
-        get() = if (currentPage == null) restoredVideoId else playbackPage?.url?.let(::watchVideoId)
+    private var restoredVideo: YouTubeVideo? = null
+    val savedVideoUrl: String?
+        get() = if (privateControl) null else (if (currentPage == null) restoredVideo else playbackPage?.savedVideo())
+            ?.playbackUrl
 
     private val playbackPage: BrowserPage?
         get() = minimizedPage ?: currentPage
     private val floatingPlaybackPage: BrowserPage?
-        get() = minimizedPage ?: currentPage?.takeIf { pictureInPictureUnavailable != null }
+        get() = minimizedPage ?: currentPage?.takeIf { androidPictureInPicture }
 
     val blockerStatus: String
         get() = when {
@@ -89,7 +107,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         get() = session != null && !privateControl && filterListsUrl() != null
 
     val canStartPictureInPicture: Boolean
-        get() = playbackPlaying && !privateControl
+        get() = playbackPlaying && !privateControl && isVideoPage(playbackPage?.url)
 
     val canMinimize: Boolean
         get() = !privateControl && !miniplayerOpen && isVideoPage(currentPage?.url, includeShorts = false)
@@ -97,41 +115,84 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     val pendingSharedUrl: String?
         get() = if (privateControl) null else pendingSharedVideo?.playbackUrl
 
-    fun start(initialTestPage: String?, restoredVideoId: String?, sharedVideo: YouTubeVideo? = null) {
-        if (starting || session != null || cleared) return
-        starting = true
+    fun start(initialTestPage: String?, restored: YouTubeVideo?, sharedVideo: YouTubeVideo? = null) {
+        if (startupTimeout != null || session != null || cleared) return
         startupLoading = true
         error = null
         testPage = initialTestPage
         privateControl = initialTestPage == "control"
-        this.restoredVideoId = restoredVideoId?.takeIf { !privateControl && videoIdPattern.matches(it) }
+        restoredVideo = restored?.takeUnless { privateControl }
         if (sharedVideo != null) pendingSharedVideo = sharedVideo
-        flowTube.prepareBlocker().accept(
-            { extension ->
-                if (!cleared && extension != null) {
-                    blocker = extension
-                    if (privateControl) {
-                        finishStarting(null)
-                    } else {
-                        flowTube.youtubeControls.accept(::finishStarting) {
-                            Log.w(LOG_TAG, "YouTube controls could not start", it)
-                            finishStarting(null)
-                        }
-                    }
+        blocker = null
+        val owner = WeakReference(this)
+        val timeout = Runnable { owner.get()?.failStartup("Browser extensions took too long to start.") }
+        startupTimeout = timeout
+        mainHandler.postDelayed(timeout, STARTUP_TIMEOUT_MS)
+        try {
+            flowTube.prepareBlocker().accept(
+                { owner.get()?.blockerReady(timeout, it) },
+                { owner.get()?.takeIf { it.startupTimeout === timeout }?.failStartup("uBlock Origin could not start.") },
+            )
+        } catch (failure: RuntimeException) {
+            Log.e(LOG_TAG, "Browser initialization failed (${failure.javaClass.simpleName})")
+            failStartup("The browser could not start.")
+        }
+    }
+
+    private fun blockerReady(attempt: Runnable, extension: WebExtension?) {
+        if (startupTimeout !== attempt) return
+        if (extension == null) {
+            failStartup("uBlock Origin could not start.")
+            return
+        }
+        blocker = extension
+        if (privateControl) {
+            finishStarting(null)
+            return
+        }
+        val owner = WeakReference(this)
+        val result = try {
+            flowTube.prepareControls()
+        } catch (failure: RuntimeException) {
+            Log.w(LOG_TAG, "YouTube controls initialization failed (${failure.javaClass.simpleName})")
+            failStartup("YouTube controls could not start.")
+            return
+        }
+        result.accept(
+            { controls ->
+                owner.get()?.takeIf { it.startupTimeout === attempt }?.let {
+                    if (controls == null) it.failStartup("YouTube controls could not start.")
+                    else it.finishStarting(controls)
                 }
             },
-            {
-                starting = false
-                if (!cleared) error = "uBlock Origin could not start."
-            },
+            { owner.get()?.takeIf { it.startupTimeout === attempt }?.failStartup("YouTube controls could not start.") },
         )
     }
 
+    private fun cancelStartup() {
+        startupTimeout?.let(mainHandler::removeCallbacks)
+        startupTimeout = null
+    }
+
+    private fun failStartup(message: String) {
+        cancelStartup()
+        startupLoading = false
+        error = message
+        Log.w(LOG_TAG, message)
+    }
+
     private fun finishStarting(controls: WebExtension?) {
-        starting = false
-        if (cleared) return
+        cancelStartup()
         youtubeControls = controls
-        openSession()
+        try {
+            openSession()
+        } catch (failure: IllegalStateException) {
+            val page = currentPage
+            currentPage = null
+            page?.let(::closePage)
+            Log.w(LOG_TAG, "Gecko session could not open (${failure.javaClass.simpleName})")
+            failStartup("The browser could not open a page.")
+        }
     }
 
     private fun openSession() {
@@ -140,11 +201,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         page.session.open(flowTube.runtime)
         if (BuildConfig.DEBUG) Log.i(LOG_TAG, "Opened Gecko session (private=$privateControl)")
         val sharedVideo = pendingSharedVideo
-        if (sharedVideo != null) {
-            openSharedVideo(sharedVideo)
-        } else {
-            page.session.loadUri(testDestination(testPage) ?: restoredVideoId?.let { "$YOUTUBE/watch?v=$it" } ?: YOUTUBE)
-        }
+        page.pendingVideo = sharedVideo ?: restoredVideo
+        val destination = sharedVideo?.playbackUrl ?: testDestination(testPage) ?: restoredVideo?.playbackUrl ?: YOUTUBE
+        if (isVideoPage(destination)) page.url = destination
+        armPageTimeout(page)
+        page.session.loadUri(destination)
+        pendingSharedVideo = null
     }
 
     private fun createBrowserPage(): BrowserPage {
@@ -156,16 +218,24 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 controls,
                 object : WebExtension.MessageDelegate {
                     override fun onConnect(port: WebExtension.Port) {
-                        if (!port.sender.isTopLevel || port.sender.session !== newSession ||
-                            youtubeUri(port.sender.url) == null
+                        if (!owns(page) || page.closed || !port.sender.isTopLevel ||
+                            port.sender.session !== newSession || controlsUri(port.sender.url) == null
                         ) {
                             port.disconnect()
                             return
                         }
+                        disconnectControls(page)
                         page.controlsPort = port
                         port.setDelegate(object : WebExtension.PortDelegate {
                             override fun onDisconnect(port: WebExtension.Port) {
-                                if (page.controlsPort === port) page.controlsPort = null
+                                if (page.controlsPort !== port) return
+                                page.controlsPort = null
+                                if (page.commandId != null) commandFailed(page, "YouTube controls disconnected.")
+                            }
+
+                            override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                                if (!owns(page) || page.controlsPort !== port || message !is JSONObject) return
+                                handleCommandResult(page, message)
                             }
                         })
                     }
@@ -175,59 +245,34 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                         message: Any,
                         sender: WebExtension.MessageSender,
                     ): GeckoResult<Any>? {
-                        if ((currentPage !== page && minimizedPage !== page) || sender.session !== newSession ||
-                            !sender.isTopLevel || youtubeUri(sender.url) == null || message !is JSONObject
+                        if (nativeApp != BRIDGE_NAME || !owns(page) || page.closed || sender.session !== newSession ||
+                            !sender.isTopLevel || controlsUri(sender.url) == null || message !is JSONObject
                         ) return GeckoResult.fromValue(false)
 
                         val handled = when (message.optString("action")) {
                             "openVideo" -> {
                                 val url = message.optString("url")
-                                if (currentPage !== page || isVideoPage(sender.url) || !isVideoPage(url)) false
+                                val timeRemaining = message.optLong("deadline") - System.currentTimeMillis()
+                                if (!foreground || currentPage !== page || !isBrowsePage(page.url) ||
+                                    timeRemaining !in 1L..1500L || !isCurrentDocument(page, message) || !isVideoPage(url)
+                                ) false
                                 else {
                                     openVideo(url, preserveBrowsePage = true, startPlayback = true)
                                     true
                                 }
                             }
-                            "startPlayback" -> isVideoPage(sender.url) && page.shouldStartPlayback
+                            "startPlayback" -> foreground && playbackPage === page &&
+                                isVideoPage(sender.url) && videoKey(sender.url) == videoKey(page.url) &&
+                                page.shouldStartPlayback
                             "minimize" -> {
-                                if (currentPage !== page || fullscreen || !canMinimize) false
-                                else {
-                                    if (message.has("request") && message.optInt("request") != page.minimizeRequest) {
-                                        return GeckoResult.fromValue(false)
-                                    }
-                                    page.minimizeRequest = null
-                                    val capture = message.optJSONObject("preview")?.let(::previewBounds)
-                                        ?.let { capturePlayerPreview?.invoke(it) }
-                                    if (capture == null) {
-                                        minimizeVideo()
-                                    } else {
-                                        capture.accept(
-                                            { if (currentPage === page) minimizeVideo(it) },
-                                            { if (currentPage === page) minimizeVideo() },
-                                        )
-                                    }
-                                    true
-                                }
-                            }
-                            "nextVideo" -> {
-                                val url = message.optString("url")
-                                if (floatingPlaybackPage !== page || !page.shouldStartPlayback || !isVideoPage(url)) false
-                                else {
-                                    newSession.loadUri(url)
-                                    true
-                                }
-                            }
-                            "previousVideo" -> {
-                                // The page has no previous-track control, so return to the last video played here.
-                                if (floatingPlaybackPage !== page || !page.shouldStartPlayback) false
-                                else loadPreviousVideo(page)
+                                isCurrentDocument(page, message) && requestMinimize(page, message)
                             }
                             else -> false
                         }
                         return GeckoResult.fromValue(handled)
                     }
                 },
-                "youtubeControls",
+                BRIDGE_NAME,
             )
         }
         newSession.promptDelegate = object : GeckoSession.PromptDelegate {
@@ -235,11 +280,10 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.SharePrompt,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
-                if (currentPage !== page) return GeckoResult.fromValue(prompt.dismiss())
-
-                val text = listOfNotNull(prompt.text, prompt.uri).filter(String::isNotBlank)
-                    .distinct().joinToString("\n")
-                val launched = launchSharesheet?.invoke(text, prompt.title) == true
+                if (currentPage !== page || controlsUri(page.url) == null) return GeckoResult.fromValue(prompt.dismiss())
+                val video = prompt.uri?.let(YouTubeVideo::fromLink)
+                    ?: prompt.text?.let(YouTubeVideo::fromSharedText)
+                val launched = video != null && launchSharesheet?.invoke(video.playbackUrl, prompt.title?.take(512)) == true
                 val result = if (launched) GeckoSession.PromptDelegate.SharePrompt.Result.SUCCESS
                 else GeckoSession.PromptDelegate.SharePrompt.Result.FAILURE
                 return GeckoResult.fromValue(prompt.confirm(result))
@@ -249,9 +293,9 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             override fun onContentPermissionRequest(
                 session: GeckoSession,
                 perm: GeckoSession.PermissionDelegate.ContentPermission,
-            ): GeckoResult<Int>? = if ((currentPage === page || minimizedPage === page) && page.shouldStartPlayback &&
+            ): GeckoResult<Int>? = if (foreground && playbackPage === page && page.shouldStartPlayback &&
                 perm.permission == GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE &&
-                youtubeUri(perm.uri) != null
+                controlsUri(perm.uri) != null
             ) {
                 GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
             } else {
@@ -274,21 +318,38 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             }
         }
         newSession.progressDelegate = object : GeckoSession.ProgressDelegate {
-            private var startedPageLoad = false
-
             override fun onPageStart(session: GeckoSession, url: String) {
-                startedPageLoad = url != "about:blank"
+                if (!owns(page) || url == "about:blank") return
+                clearMinimize(page)
+                page.secureHost = null
+                disconnectControls(page)
+                if (currentPage === page) {
+                    error = null
+                    armPageTimeout(page)
+                    page.loading = true
+                }
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
-                if (startupLoading && currentPage === page && startedPageLoad) {
-                    startupLoading = false
-                }
+                if (currentPage !== page || !page.loading || !success) return
+                cancelPageTimeout(page)
+                startupLoading = false
+            }
+
+            override fun onSecurityChange(session: GeckoSession, securityInfo: GeckoSession.ProgressDelegate.SecurityInformation) {
+                if (!owns(page)) return
+                val host: String? = securityInfo.host
+                page.secureHost = if (securityInfo.isSecure && !securityInfo.isException) host?.lowercase() else null
             }
         }
         newSession.mediaSessionDelegate = object : MediaSession.Delegate {
             override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
+                if (!foreground || playbackPage !== page || page.closed) {
+                    if (!page.closed) mediaSession.pause()
+                    return
+                }
                 page.startPlaybackUntil = 0
+                if (page.commandAction == "play") clearCommand(page)
                 page.hasPlayedVideo = true
                 page.playingMedia = mediaSession
                 if (floatingPlaybackPage === page && dismissPictureInPicture == null) {
@@ -303,6 +364,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) = onPause(session, mediaSession)
 
             override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) = onPause(session, mediaSession)
+
+            override fun onPositionState(session: GeckoSession, mediaSession: MediaSession, state: MediaSession.PositionState) {
+                if (page.playingMedia === mediaSession && playbackPage === page) {
+                    page.position = positionSeconds(state.duration, state.position)
+                }
+            }
 
             override fun onFullscreen(
                 session: GeckoSession,
@@ -321,13 +388,13 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 placementToken: String,
                 videoDetails: PictureInPictureController.VideoDetails,
             ) {
-                if (page === playbackPage && placementToken.isNotEmpty()) {
+                if (page === cloneSource && page === playbackPage && placementToken.isNotEmpty()) {
                     pendingPictureInPicture?.invoke(placementToken, videoDetails)
                 }
             }
 
             override fun onExitPictureInPicture(session: GeckoSession) {
-                if (page === playbackPage) dismissPictureInPicture?.invoke()
+                if (page === cloneSource && page === playbackPage) dismissPictureInPicture?.invoke()
             }
         })
         newSession.navigationDelegate = object : GeckoSession.NavigationDelegate {
@@ -335,11 +402,42 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny>? {
-                if (currentPage !== page || !request.hasUserGesture ||
-                    !isBrowsePage(page.url) || !isVideoPage(request.uri)
-                ) return null
-                openVideo(request.uri, preserveBrowsePage = true, startPlayback = true)
-                return GeckoResult.deny()
+                if (!owns(page) || page.closed) return GeckoResult.deny()
+                val url = request.uri
+                if (!canEmbed(url)) {
+                    if (currentPage === page && foreground && request.hasUserGesture && !request.isRedirect &&
+                        authenticationHost(page.url) == null
+                    ) {
+                        val opened = webUri(url)?.let { openExternalLink?.invoke(url) } == true
+                        if (!opened) notice?.invoke("FlowTube can only open secure YouTube pages here.")
+                    }
+                    return GeckoResult.deny()
+                }
+                if (!privateControl && currentPage === page && request.hasUserGesture && isBrowsePage(page.url) && isVideoPage(url)) {
+                    openVideo(url, preserveBrowsePage = true, startPlayback = true)
+                    return GeckoResult.deny()
+                }
+                if (currentPage === page && request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW &&
+                    authenticationHost(url) != null
+                ) {
+                    newSession.loadUri(url)
+                    return GeckoResult.deny()
+                }
+                return null
+            }
+
+            override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
+                if (!owns(page) || uri == null || !canEmbed(uri)) return null
+                if (currentPage === page) {
+                    page.failedUrl = uri
+                    showPageError(page, "The page couldn’t load. Check your connection and try again.")
+                } else if (minimizedPage === page) {
+                    val wasInAndroidPip = androidPictureInPicture
+                    closeMiniplayer()
+                    notice?.invoke("The video couldn’t load.")
+                    if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
+                }
+                return null
             }
 
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
@@ -352,20 +450,41 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean,
             ) {
-                if (privateControl) return
+                if (!owns(page)) return
+                if (url != null && url != "about:blank" && !canEmbed(url)) {
+                    if (currentPage === page) {
+                        page.url = null
+                        showPageError(page, "FlowTube blocked a page outside YouTube.")
+                        session.stop()
+                    }
+                    return
+                }
                 val previous = page.url
                 if (previous != url) {
-                    page.minimizeRequest = null
+                    clearMinimize(page)
+                    if (videoKey(previous) != videoKey(url)) {
+                        page.position = null
+                        page.requestedStartSeconds = null
+                    }
                     if (isVideoPage(previous) && isVideoPage(url) && videoKey(previous) != videoKey(url)) {
                         if (videoKey(url) != videoKey(page.returningToVideo)) {
+                            if (page.previousVideos.size == MAX_VIDEO_HISTORY) page.previousVideos.removeFirst()
                             page.previousVideos.addLast(requireNotNull(previous))
                         }
                         page.returningToVideo = null
                         page.hasPlayedVideo = false
                         if (minimizedPage === page) miniplayerPreview = null
+                        if (page.commandAction != "play") clearCommand(page)
                     }
                 }
                 page.url = url
+                val pending = page.pendingVideo
+                if (pending != null && pending.id == videoKey(url)) {
+                    page.requestedStartSeconds = pending.startSeconds
+                    page.pendingVideo = null
+                } else if (hasUserGesture) {
+                    page.pendingVideo = null
+                }
                 if (floatingPlaybackPage === page && isVideoPage(url)) {
                     page.session.setActive(true)
                 }
@@ -374,7 +493,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                     closeMiniplayer()
                 } else if (isBrowsePage(url)) {
                     page.startPlaybackUntil = 0
-                    browseBeforeVideo?.close()
+                    browseBeforeVideo?.let(::closePage)
                     browseBeforeVideo = null
                 }
             }
@@ -382,30 +501,80 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         return page
     }
 
-    fun retry() {
-        start(testPage, videoId)
+    private fun owns(page: BrowserPage): Boolean =
+        page === currentPage || page === minimizedPage || page === browseBeforeVideo
+
+    private fun canEmbed(url: String): Boolean =
+        embeddedWebUri(url) != null || blocker?.metaData?.baseUrl?.let { url.startsWith(it) } == true ||
+            (BuildConfig.DEBUG && url == testDestination("cosmetic"))
+
+    private fun armPageTimeout(page: BrowserPage) {
+        cancelPageTimeout(page)
+        val timeout = Runnable {
+            if (currentPage === page) {
+                showPageError(page, "The page took too long to load.")
+                page.session.stop()
+            }
+        }
+        page.loadTimeout = timeout
+        mainHandler.postDelayed(timeout, PAGE_TIMEOUT_MS)
     }
 
-    fun startPictureInPicture(onUnavailable: () -> Unit) {
-        pictureInPictureUnavailable = onUnavailable
+    private fun cancelPageTimeout(page: BrowserPage) {
+        page.loadTimeout?.let(mainHandler::removeCallbacks)
+        page.loadTimeout = null
+        page.loading = false
+    }
+
+    private fun showPageError(page: BrowserPage, message: String) {
+        cancelPageTimeout(page)
+        clearMinimize(page)
+        clearCommand(page)
+        page.startPlaybackUntil = 0
+        startupLoading = false
+        error = message
+        Log.w(LOG_TAG, message)
+    }
+
+    fun retry() {
+        val page = currentPage
+        if (page == null) {
+            start(testPage, restoredVideo)
+            return
+        }
+        val retryUrl = page.failedUrl
+        page.failedUrl = null
+        error = null
+        armPageTimeout(page)
+        if (retryUrl != null) page.session.loadUri(retryUrl) else page.session.reload()
+    }
+
+    fun onForeground() {
+        foreground = true
+        session?.setActive(true)
+    }
+
+    fun startPictureInPicture() {
+        androidPictureInPicture = true
         if (dismissPictureInPicture == null) startVideoClone(onReady = {}, onFailed = {})
     }
 
     private fun startVideoClone(onReady: () -> Unit, onFailed: () -> Unit) {
         val page = playbackPage
-        if (page == null || privateControl) {
-            val onUnavailable = pictureInPictureUnavailable
-            pictureInPictureUnavailable = null
+        if (page == null || page.closed || page.cloneRequest != null || privateControl || !foreground) {
+            val wasInAndroidPip = androidPictureInPicture
+            androidPictureInPicture = false
             onFailed()
-            onUnavailable?.invoke()
+            if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
             return
         }
         val pip = page.session.sessionPictureInPicture
+        cloneSource = page
         // Keep the original page active while its video is shown by the clone.
         pip.setKeepActive(true)
         val dismiss = dismiss@{
-            val onUnavailable = pictureInPictureUnavailable
-            if (onUnavailable != null && pictureInPictureTrackChange != null) {
+            val wasInAndroidPip = androidPictureInPicture
+            if (wasInAndroidPip && pictureInPictureTrackChange != null) {
                 // Selecting another video can destroy Gecko's cloned element while Android's window stays open.
                 val hadClone = pictureInPicture != null
                 releaseVideoClone()
@@ -419,7 +588,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                 return@dismiss
             }
             when {
-                miniplayerOpen && onUnavailable != null -> closeMiniplayer()
+                miniplayerOpen && wasInAndroidPip -> closeMiniplayer()
                 miniplayerOpen -> {
                     val hadClone = pictureInPicture != null
                     stopVideoClone(pauseSource = false, sourceVisible = true)
@@ -431,16 +600,17 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
                     }
                 }
                 else -> {
-                    stopVideoClone(pauseSource = onUnavailable != null, sourceVisible = onUnavailable == null)
-                    if (onUnavailable == null) onFailed()
+                    stopVideoClone(pauseSource = wasInAndroidPip, sourceVisible = !wasInAndroidPip)
+                    if (!wasInAndroidPip) onFailed()
                 }
             }
-            onUnavailable?.invoke()
+            if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
             Unit
         }
         dismissPictureInPicture = dismiss
         val acceptToken: (String, PictureInPictureController.VideoDetails) -> Unit = { token, video ->
             pendingPictureInPicture = null
+            cancelCloneTimeout()
             val player = GeckoSession(GeckoSessionSettings.Builder().pictureInPictureToken(token).build())
             player.contentDelegate = object : GeckoSession.ContentDelegate {
                 override fun onCrash(session: GeckoSession) {
@@ -453,14 +623,29 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             player.open(flowTube.runtime)
             // Gecko's clone needs a paintable document in the player session.
             player.loadUri("about:blank")
+            if (page.commandId == null) clearPictureInPictureTrackChange()
             onReady()
         }
         pendingPictureInPicture = acceptToken
-        pip.request().accept(
-            { if (pendingPictureInPicture === acceptToken) dismiss() },
+        val timeout = Runnable {
+            if (pendingPictureInPicture === acceptToken) {
+                Log.w(LOG_TAG, "Gecko picture-in-picture timed out")
+                dismiss()
+            }
+        }
+        cloneTimeout = timeout
+        mainHandler.postDelayed(timeout, 2_500)
+        val request = pip.request()
+        page.cloneRequest = request
+        request.accept(
             {
+                if (page.cloneRequest === request) page.cloneRequest = null
+                if (pendingPictureInPicture === acceptToken) dismiss()
+            },
+            {
+                if (page.cloneRequest === request) page.cloneRequest = null
                 if (dismissPictureInPicture === dismiss) {
-                    Log.w(LOG_TAG, "Gecko could not start picture-in-picture", it)
+                    Log.w(LOG_TAG, "Gecko could not start picture-in-picture")
                     dismiss()
                 }
             },
@@ -469,7 +654,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     fun leavePictureInPicture() {
         if (miniplayerOpen) {
-            pictureInPictureUnavailable = null
+            androidPictureInPicture = false
             clearPictureInPictureTrackChange()
         } else {
             stopVideoClone(pauseSource = false, sourceVisible = true)
@@ -477,7 +662,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     }
 
     fun stopBackgroundPlayback() {
-        currentPage?.minimizeRequest = null
+        foreground = false
+        currentPage?.let {
+            clearMinimize(it)
+            clearCommand(it)
+            it.startPlaybackUntil = 0
+        }
         if (miniplayerOpen) {
             closeMiniplayer()
         } else {
@@ -487,25 +677,35 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     private fun minimizeVideo(preview: Bitmap? = null) {
         val source = currentPage ?: return
-        if (!canMinimize || fullscreen || dismissPictureInPicture != null) return
+        if (!foreground || !canMinimize || fullscreen || dismissPictureInPicture != null) return
+        val sourceUrl = source.url
         val showMiniplayer = show@{
-            if (currentPage !== source || !canMinimize || fullscreen) {
-                if (pictureInPictureUnavailable == null) {
+            if (!foreground || currentPage !== source || sourceUrl != source.url || !canMinimize || fullscreen) {
+                if (!androidPictureInPicture) {
                     stopVideoClone(pauseSource = false, sourceVisible = true)
                 }
                 return@show
             }
-            val browse = browseBeforeVideo ?: createBrowserPage().apply {
-                session.open(flowTube.runtime)
-                session.loadUri(YOUTUBE)
-            }
+            val retainedBrowse = browseBeforeVideo
+            val browse = retainedBrowse ?: createBrowserPage()
             browseBeforeVideo = null
             miniplayerPreview = if (pictureInPicture == null) preview else null
             source.session.sessionPictureInPicture.setKeepActive(true)
             minimizedPage = source
+            cancelPageTimeout(source)
             currentPage = browse
+            error = null
+            if (retainedBrowse == null) {
+                browse.session.open(flowTube.runtime)
+                armPageTimeout(browse)
+                browse.session.loadUri(YOUTUBE)
+            }
         }
-        startVideoClone(onReady = showMiniplayer, onFailed = showMiniplayer)
+        if (source.hasPlayedVideo || source.playingMedia != null) {
+            startVideoClone(onReady = showMiniplayer, onFailed = showMiniplayer)
+        } else {
+            showMiniplayer()
+        }
     }
 
     fun expandMiniplayer() {
@@ -516,6 +716,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         miniplayerPreview = null
         browseBeforeVideo = browse
         currentPage = source
+        error = null
     }
 
     fun closeMiniplayer() {
@@ -523,7 +724,7 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         stopVideoClone(pauseSource = true, sourceVisible = false)
         minimizedPage = null
         miniplayerPreview = null
-        source.close()
+        closePage(source)
     }
 
     fun toggleFloatingPlayback() {
@@ -531,14 +732,15 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         val playing = page.playingMedia
         if (playing != null) {
             playing.pause()
-        } else {
-            page.startPlaybackUntil = SystemClock.elapsedRealtime() + 10_000
+        } else if (page.commandId == null) {
+            page.startPlaybackUntil = SystemClock.elapsedRealtime() + PLAYBACK_TIMEOUT_MS
             page.session.setActive(true)
             if (pictureInPicture != null || page.hasPlayedVideo) {
-                page.controlsPort?.postMessage(JSONObject().put("action", "play"))
+                sendCommand(page, "play")
             } else {
                 // The original document may already have been denied autoplay. A fresh load
                 // can use the permission scoped to this explicit Play tap.
+                beginCommand(page, "play")
                 page.session.reload()
             }
         }
@@ -546,14 +748,14 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     fun changeFloatingVideo(action: String) {
         val page = floatingPlaybackPage ?: return
-        val port = page.controlsPort ?: return
-        if (pictureInPictureUnavailable != null) {
+        if (page.controlsPort == null || page.commandId != null || action !in setOf("next", "previous")) return
+        if (androidPictureInPicture) {
             clearPictureInPictureTrackChange()
             val timeout = Runnable {
                 if (pictureInPicture == null) {
-                    val onUnavailable = pictureInPictureUnavailable
+                    val wasInAndroidPip = androidPictureInPicture
                     stopVideoClone(pauseSource = true, sourceVisible = false)
-                    onUnavailable?.invoke()
+                    if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
                 } else {
                     pictureInPictureTrackChange = null
                 }
@@ -561,12 +763,63 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             pictureInPictureTrackChange = timeout
             mainHandler.postDelayed(timeout, 10_000)
         }
-        page.startPlaybackUntil = SystemClock.elapsedRealtime() + 10_000
+        page.startPlaybackUntil = SystemClock.elapsedRealtime() + PLAYBACK_TIMEOUT_MS
         page.session.setActive(true)
         // For ordinary watch links, the prior video in this session takes precedence over YouTube's controls.
-        if (action != "previous" || watchVideoId(page.url) == null || !loadPreviousVideo(page)) {
-            port.postMessage(JSONObject().put("action", action))
+        if (action == "previous" && watchVideoId(page.url) != null && page.previousVideos.isNotEmpty()) {
+            beginCommand(page, action)
+            loadPreviousVideo(page)
+        } else {
+            sendCommand(page, action)
         }
+    }
+
+    private fun beginCommand(page: BrowserPage, action: String): Int {
+        val id = ++page.nextRequest
+        page.commandId = id
+        page.commandAction = action
+        val timeout = Runnable {
+            if (page.commandId == id) commandFailed(page, "YouTube didn’t respond to the playback control.")
+        }
+        page.commandTimeout = timeout
+        mainHandler.postDelayed(timeout, PLAYBACK_TIMEOUT_MS)
+        return id
+    }
+
+    private fun sendCommand(page: BrowserPage, action: String) {
+        val port = page.controlsPort
+        if (port == null) {
+            commandFailed(page, "YouTube controls are disconnected.")
+            return
+        }
+        val id = beginCommand(page, action)
+        port.postMessage(JSONObject().put("action", action).put("request", id))
+    }
+
+    private fun handleCommandResult(page: BrowserPage, message: JSONObject) {
+        val id = message.opt("request") as? Int ?: return
+        if (page.commandId != id || floatingPlaybackPage !== page || !isCurrentDocument(page, message)) return
+        val action = page.commandAction
+        val next = message.optString("nextUrl")
+        when {
+            message.opt("handled") == true -> Unit // Release on playback or a different video, whichever applies.
+            action == "next" && isVideoPage(next) && videoKey(next) != videoKey(page.url) -> page.session.loadUri(next)
+            action == "previous" && loadPreviousVideo(page) -> Unit
+            else -> commandFailed(page, "That playback control is unavailable for this video.")
+        }
+    }
+
+    private fun commandFailed(page: BrowserPage, message: String) {
+        clearCommand(page)
+        page.startPlaybackUntil = 0
+        notice?.invoke(message)
+    }
+
+    private fun clearCommand(page: BrowserPage) {
+        page.commandTimeout?.let(mainHandler::removeCallbacks)
+        page.commandTimeout = null
+        page.commandId = null
+        page.commandAction = null
     }
 
     private fun loadPreviousVideo(page: BrowserPage): Boolean {
@@ -584,27 +837,41 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private fun releaseVideoClone() {
         dismissPictureInPicture = null
         pendingPictureInPicture = null
+        cloneSource = null
+        cancelCloneTimeout()
         val playback = pictureInPicture
         pictureInPicture = null
-        playback?.player?.takeIf { it.isOpen }?.close()
+        playback?.player?.apply {
+            contentDelegate = null
+            if (isOpen) close()
+        }
+    }
+
+    private fun cancelCloneTimeout() {
+        cloneTimeout?.let(mainHandler::removeCallbacks)
+        cloneTimeout = null
     }
 
     private fun stopVideoClone(pauseSource: Boolean, sourceVisible: Boolean) {
-        pictureInPictureUnavailable = null
+        androidPictureInPicture = false
         val changingTrack = pictureInPictureTrackChange != null
         clearPictureInPictureTrackChange()
-        if (dismissPictureInPicture == null && !miniplayerOpen && !changingTrack) return
+        val page = cloneSource ?: playbackPage
+        val hadClone = dismissPictureInPicture != null || miniplayerOpen || changingTrack
         releaseVideoClone()
-        val page = playbackPage
         val source = page?.session
         if (source?.isOpen == true) {
             if (pauseSource) {
                 page.playingMedia?.pause()
+                page.playingMedia = null
                 if (fullscreen && !miniplayerOpen) source.exitFullScreen()
             }
             val pip = source.sessionPictureInPicture
-            pip.exit()
-            if (pip.setKeepActive(false) && !sourceVisible) source.setActive(false)
+            if (hadClone) {
+                pip.exit().accept({}, { Log.w(LOG_TAG, "Gecko could not release picture-in-picture") })
+                pip.setKeepActive(false)
+            }
+            if (!sourceVisible) source.setActive(false)
         }
     }
 
@@ -618,11 +885,12 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
             fullscreen -> session?.exitFullScreen()
             allowMiniplayer && canMinimize -> minimizeFromBack()
             browse != null -> {
-                val video = currentPage
+                val video = currentPage ?: return
                 stopVideoClone(pauseSource = true, sourceVisible = false)
                 browseBeforeVideo = null
                 currentPage = browse
-                video?.close()
+                error = null
+                closePage(video)
             }
             canGoBack -> session?.goBack()
             miniplayerOpen -> closeMiniplayer()
@@ -631,31 +899,66 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
 
     private fun minimizeFromBack() {
         val page = currentPage ?: return
-        if (page.minimizeRequest != null || dismissPictureInPicture != null) return
+        if (page.minimizeTimeout != null || dismissPictureInPicture != null) return
         val port = page.controlsPort
         if (port == null || page.playingMedia != null) {
             minimizeVideo()
             return
         }
-        val request = ++page.nextMinimizeRequest
+        val request = ++page.nextRequest
         page.minimizeRequest = request
+        scheduleMinimize(page, 300)
         port.postMessage(JSONObject().put("action", "minimize").put("request", request))
-        mainHandler.postDelayed({
-            if (page.minimizeRequest == request) {
-                page.minimizeRequest = null
-                if (currentPage === page) minimizeVideo()
-            }
-        }, 300)
+    }
+
+    private fun isCurrentDocument(page: BrowserPage, message: JSONObject): Boolean {
+        val url = controlsUri(message.optString("pageUrl")) ?: return false
+        return controlsUri(page.url) == url
+    }
+
+    private fun requestMinimize(page: BrowserPage, message: JSONObject): Boolean {
+        if (!foreground || currentPage !== page || fullscreen || !canMinimize || dismissPictureInPicture != null) return false
+        if (message.has("request")) {
+            if (message.opt("request") != page.minimizeRequest) return false
+        } else if (page.minimizeTimeout != null) {
+            return false
+        }
+        clearMinimize(page)
+        val capture = message.optJSONObject("preview")?.let(::previewBounds)?.let { capturePlayerPreview?.invoke(it) }
+        if (capture == null) {
+            minimizeVideo()
+        } else {
+            val timeout = scheduleMinimize(page, 500)
+            val owner = WeakReference(this)
+            capture.accept(
+                { owner.get()?.finishMinimize(page, timeout, it) },
+                { owner.get()?.finishMinimize(page, timeout, null) },
+            )
+        }
+        return true
+    }
+
+    private fun scheduleMinimize(page: BrowserPage, delayMs: Long): Runnable {
+        val timeout = Runnable { page.minimizeTimeout?.let { finishMinimize(page, it, null) } }
+        page.minimizeTimeout = timeout
+        mainHandler.postDelayed(timeout, delayMs)
+        return timeout
+    }
+
+    private fun finishMinimize(page: BrowserPage, timeout: Runnable, preview: Bitmap?) {
+        if (page.minimizeTimeout !== timeout) return
+        clearMinimize(page)
+        if (currentPage === page) minimizeVideo(preview)
+    }
+
+    private fun clearMinimize(page: BrowserPage) {
+        page.minimizeTimeout?.let(mainHandler::removeCallbacks)
+        page.minimizeTimeout = null
+        page.minimizeRequest = null
     }
 
     fun openFilterLists() {
-        filterListsUrl()?.let {
-            closeMiniplayer()
-            stopVideoClone(pauseSource = false, sourceVisible = true)
-            browseBeforeVideo?.close()
-            browseBeforeVideo = null
-            session?.loadUri(it)
-        }
+        filterListsUrl()?.let(::navigateCurrent)
     }
 
     fun openSharedVideo(video: YouTubeVideo) {
@@ -672,27 +975,85 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
         closeMiniplayer()
         stopVideoClone(pauseSource = false, sourceVisible = true)
         if (fullscreen) from.session.exitFullScreen()
+        resetNavigation(from)
         if (preserveBrowsePage) {
             val video = createBrowserPage()
             video.url = url
-            if (startPlayback) video.startPlaybackUntil = SystemClock.elapsedRealtime() + 10_000
+            if (!startPlayback) video.pendingVideo = YouTubeVideo.fromLink(url)
+            if (startPlayback) video.startPlaybackUntil = SystemClock.elapsedRealtime() + PLAYBACK_TIMEOUT_MS
+            browseBeforeVideo?.let(::closePage)
+            from.playingMedia?.pause()
+            from.session.setActive(false)
             browseBeforeVideo = from
             currentPage = video
+            fullscreen = false
+            fullscreenVideoIsLandscape = false
             video.session.open(flowTube.runtime)
+            armPageTimeout(video)
             video.session.load(GeckoSession.Loader().uri(url).referrer(from.session))
         } else {
+            from.pendingVideo = YouTubeVideo.fromLink(url)
+            from.playingMedia?.pause()
+            from.playingMedia = null
+            armPageTimeout(from)
             from.session.loadUri(url)
         }
     }
 
     fun openTestPage(page: String) {
         // A warm launch can navigate the current profile. The control itself requires a cold start.
-        testDestination(page)?.let {
-            closeMiniplayer()
-            stopVideoClone(pauseSource = false, sourceVisible = true)
-            browseBeforeVideo?.close()
-            browseBeforeVideo = null
-            session?.loadUri(it)
+        testDestination(page)?.let(::navigateCurrent)
+    }
+
+    private fun navigateCurrent(url: String) {
+        val page = currentPage ?: return
+        closeMiniplayer()
+        stopVideoClone(pauseSource = false, sourceVisible = true)
+        if (fullscreen) page.session.exitFullScreen()
+        browseBeforeVideo?.let(::closePage)
+        browseBeforeVideo = null
+        resetNavigation(page)
+        armPageTimeout(page)
+        page.session.loadUri(url)
+    }
+
+    private fun resetNavigation(page: BrowserPage) {
+        clearMinimize(page)
+        clearCommand(page)
+        disconnectControls(page)
+        cancelPageTimeout(page)
+        page.failedUrl = null
+        page.pendingVideo = null
+        page.requestedStartSeconds = null
+        page.startPlaybackUntil = 0
+        error = null
+    }
+
+    private fun disconnectControls(page: BrowserPage) {
+        val port = page.controlsPort ?: return
+        page.controlsPort = null
+        port.setDelegate(null)
+        port.disconnect()
+    }
+
+    private fun closePage(page: BrowserPage) {
+        page.closed = true
+        clearMinimize(page)
+        clearCommand(page)
+        cancelPageTimeout(page)
+        disconnectControls(page)
+        page.playingMedia = null
+        page.cloneRequest = null
+        page.session.apply {
+            navigationDelegate = null
+            progressDelegate = null
+            mediaSessionDelegate = null
+            contentDelegate = null
+            promptDelegate = null
+            permissionDelegate = null
+            setPictureInPictureDelegate(null)
+            youtubeControls?.let { webExtensionController.setMessageDelegate(it, null, BRIDGE_NAME) }
+            if (isOpen) close()
         }
     }
 
@@ -714,38 +1075,51 @@ internal class BrowserSession(application: Application) : AndroidViewModel(appli
     private fun handleContentExit(deadSession: GeckoSession, reason: String) {
         if (deadSession === browseBeforeVideo?.session) {
             Log.w(LOG_TAG, reason)
-            browseBeforeVideo?.close()
+            browseBeforeVideo?.let(::closePage)
             browseBeforeVideo = null
             return
         }
         if (deadSession === minimizedPage?.session) {
             Log.w(LOG_TAG, reason)
+            val wasInAndroidPip = androidPictureInPicture
             closeMiniplayer()
+            notice?.invoke("The miniplayer stopped.")
+            if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
             return
         }
         val page = currentPage ?: return
         if (deadSession !== page.session) return
         Log.w(LOG_TAG, reason)
-        restoredVideoId = videoId
+        restoredVideo = if (privateControl) null else playbackPage?.savedVideo()
+        val wasInAndroidPip = androidPictureInPicture
         closeMiniplayer()
         stopVideoClone(pauseSource = false, sourceVisible = false)
-        browseBeforeVideo?.close()
+        browseBeforeVideo?.let(::closePage)
         browseBeforeVideo = null
         currentPage = null
         fullscreen = false
         fullscreenVideoIsLandscape = false
-        page.close()
+        closePage(page)
+        startupLoading = false
         error = "The page stopped. You can reopen it."
+        if (wasInAndroidPip) dismissAndroidPictureInPicture?.invoke()
     }
 
     override fun onCleared() {
         cleared = true
+        cancelStartup()
         stopBackgroundPlayback()
-        browseBeforeVideo?.close()
+        browseBeforeVideo?.let(::closePage)
         browseBeforeVideo = null
         val page = currentPage
         currentPage = null
-        page?.close()
+        page?.let(::closePage)
+        mainHandler.removeCallbacksAndMessages(null)
+        capturePlayerPreview = null
+        launchSharesheet = null
+        openExternalLink = null
+        notice = null
+        dismissAndroidPictureInPicture = null
     }
 }
 
@@ -755,32 +1129,44 @@ private class BrowserPage(val session: GeckoSession) {
     var canGoBack by mutableStateOf(false)
     var startPlaybackUntil = 0L
     var hasPlayedVideo = false
+    var position: Int? = null
+    var pendingVideo: YouTubeVideo? = null
+    var requestedStartSeconds: Int? = null
+    var secureHost by mutableStateOf<String?>(null)
+    var closed = false
+    var loading = false
+    var loadTimeout: Runnable? = null
+    var failedUrl: String? = null
     var controlsPort by mutableStateOf<WebExtension.Port?>(null)
     var minimizeRequest: Int? = null
-    var nextMinimizeRequest = 0
+    var minimizeTimeout: Runnable? = null
+    var nextRequest = 0
+    var commandId: Int? = null
+    var commandAction: String? = null
+    var commandTimeout: Runnable? = null
+    var cloneRequest: GeckoResult<Void>? = null
     val previousVideos = ArrayDeque<String>()
     var returningToVideo: String? = null
     val shouldStartPlayback: Boolean
         get() = SystemClock.elapsedRealtime() < startPlaybackUntil
 
-    fun close() {
-        if (session.isOpen) session.close()
+    fun savedVideo(): YouTubeVideo? {
+        pendingVideo?.let { return it }
+        val location = url ?: return null
+        if (!isVideoPage(location)) return null
+        val video = YouTubeVideo.fromLink(location) ?: return null
+        return if (controlsUri(location)?.rawPath?.startsWith("/live/") == true) video
+        else video.copy(startSeconds = position ?: video.startSeconds ?: requestedStartSeconds)
     }
 }
 
-private fun youtubeUri(url: String?): Uri? = url?.let(Uri::parse)?.takeIf {
-    it.scheme == "https" && it.port == -1 && it.userInfo == null &&
-        (it.host == "m.youtube.com" || it.host == "www.youtube.com")
-}
+private fun watchVideoId(url: String?): String? = controlsUri(url)?.takeIf { it.rawPath == "/watch" }
+    ?.let { YouTubeVideo.fromLink(it.toString())?.id }
 
-// Save only a public watch ID in Android task state, never Gecko form or history data.
-private fun watchVideoId(url: String?): String? = youtubeUri(url)?.takeIf { it.encodedPath == "/watch" }
-    ?.getQueryParameter("v")?.takeIf(videoIdPattern::matches)
-
-private fun videoKey(url: String?): String? = watchVideoId(url) ?: youtubeUri(url)?.lastPathSegment
+private fun videoKey(url: String?): String? = if (isVideoPage(url)) url?.let(YouTubeVideo::fromLink)?.id else null
 
 private fun isVideoPage(url: String?, includeShorts: Boolean = true): Boolean {
-    val path = youtubeUri(url)?.encodedPath ?: return false
+    val path = controlsUri(url)?.rawPath ?: return false
     return when {
         path == "/watch" -> watchVideoId(url) != null
         !includeShorts && path.startsWith("/shorts/") -> false
@@ -790,7 +1176,7 @@ private fun isVideoPage(url: String?, includeShorts: Boolean = true): Boolean {
 
 private val shortOrLivePath = Regex("/(?:shorts|live)/${videoIdPattern.pattern}/?")
 
-private fun isBrowsePage(url: String?): Boolean = youtubeUri(url) != null && !isVideoPage(url)
+private fun isBrowsePage(url: String?): Boolean = controlsUri(url) != null && !isVideoPage(url)
 
 private fun previewBounds(preview: JSONObject): RectF? {
     val bounds = RectF(

@@ -15,10 +15,14 @@ import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
+import android.os.BadParcelableException
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
@@ -39,6 +43,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -77,6 +82,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -93,6 +100,7 @@ import org.mozilla.geckoview.GeckoView
 private const val SETTINGS_ACTION = "org.flowtube.android.OPEN_SETTINGS"
 private const val SETTINGS_SHORTCUT = "settings"
 private const val STATE_VIDEO = "video"
+private const val STATE_VIDEO_URL = "videoUrl"
 private const val STATE_PENDING_SHARE = "pendingShare"
 private const val STATE_SETTINGS = "settings"
 private const val PIP_CONTROL_ACTION = "org.flowtube.android.PIP_CONTROL"
@@ -129,6 +137,12 @@ class MainActivity : ComponentActivity() {
         browser = ViewModelProvider(this)[BrowserSession::class.java]
         browser.capturePlayerPreview = ::capturePlayerPreview
         browser.launchSharesheet = ::launchSharesheet
+        browser.openExternalLink = ::openExternalLink
+        browser.notice = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+        browser.dismissAndroidPictureInPicture = {
+            if (isInPictureInPictureMode) moveTaskToBack(true)
+        }
+        inPictureInPicture = isInPictureInPictureMode
         settingsOpen = savedInstanceState?.getBoolean(STATE_SETTINGS) ?: (intent.action == SETTINGS_ACTION)
         if (supportsPictureInPicture) {
             ContextCompat.registerReceiver(
@@ -196,10 +210,21 @@ class MainActivity : ComponentActivity() {
                             val openSession = browser.session
                             val error = browser.error
                             if (openSession != null) {
-                                GeckoContent(openSession, bounds, viewId = browserViewId)
-                            } else if (error != null) {
+                                Column(bounds) {
+                                    browser.signInOrigin?.let { origin ->
+                                        Text(
+                                            if (browser.signInSecure) origin else "$origin (verifying connection)",
+                                            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+                                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        )
+                                    }
+                                    GeckoContent(openSession, Modifier.weight(1f).fillMaxWidth(), viewId = browserViewId)
+                                }
+                            }
+                            if (error != null) {
                                 Column(
-                                    modifier = bounds,
+                                    modifier = bounds.background(MaterialTheme.colorScheme.surface)
+                                        .clickable(interactionSource = null, indication = null) {},
                                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
@@ -248,7 +273,9 @@ class MainActivity : ComponentActivity() {
         } else {
             savedInstanceState.getString(STATE_PENDING_SHARE)?.let(YouTubeVideo::fromLink)
         }
-        browser.start(testPage(intent), savedInstanceState?.getString(STATE_VIDEO), sharedVideo)
+        val restored = savedInstanceState?.getString(STATE_VIDEO_URL)?.let(YouTubeVideo::fromLink)
+            ?: savedInstanceState?.getString(STATE_VIDEO)?.takeIf(videoIdPattern::matches)?.let { YouTubeVideo(it, null) }
+        browser.start(testPage(intent), restored, sharedVideo)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -262,7 +289,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString(STATE_VIDEO, browser.videoId)
+        outState.putString(STATE_VIDEO_URL, browser.savedVideoUrl)
         outState.putString(STATE_PENDING_SHARE, browser.pendingSharedUrl)
         outState.putBoolean(STATE_SETTINGS, settingsOpen)
         super.onSaveInstanceState(outState)
@@ -299,13 +326,17 @@ class MainActivity : ComponentActivity() {
     private fun showPictureInPicture() {
         if (inPictureInPicture) return
         inPictureInPicture = true
-        browser.startPictureInPicture {
-            if (isInPictureInPictureMode) moveTaskToBack(true)
-        }
+        browser.startPictureInPicture()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        browser.onForeground()
+        if (isInPictureInPictureMode) browser.startPictureInPicture()
     }
 
     override fun onStop() {
-        browser.stopBackgroundPlayback()
+        if (!isChangingConfigurations) browser.stopBackgroundPlayback()
         super.onStop()
     }
 
@@ -313,6 +344,9 @@ class MainActivity : ComponentActivity() {
         if (supportsPictureInPicture) unregisterReceiver(pipControls)
         browser.capturePlayerPreview = null
         browser.launchSharesheet = null
+        browser.openExternalLink = null
+        browser.notice = null
+        browser.dismissAndroidPictureInPicture = null
         super.onDestroy()
     }
 
@@ -323,9 +357,20 @@ class MainActivity : ComponentActivity() {
             page?.let {
                 val left = (bounds.left * it.width).toInt()
                 val top = (bounds.top * it.height).toInt()
-                val width = (bounds.right * it.width).toInt() - left
-                val height = (bounds.bottom * it.height).toInt() - top
-                if (width > 0 && height > 0) Bitmap.createBitmap(it, left, top, width, height) else null
+                val right = (bounds.right * it.width).toInt()
+                val bottom = (bounds.bottom * it.height).toInt()
+                val width = right - left
+                val height = bottom - top
+                if (width <= 0 || height <= 0) return@let null
+                val scale = minOf(1f, 480f / maxOf(width, height))
+                val preview = createBitmap(
+                    (width * scale).toInt().coerceAtLeast(1), (height * scale).toInt().coerceAtLeast(1),
+                )
+                Canvas(preview).drawBitmap(
+                    it, Rect(left, top, right, bottom), Rect(0, 0, preview.width, preview.height),
+                    Paint(Paint.FILTER_BITMAP_FLAG),
+                )
+                preview
             }
         }
     }
@@ -372,9 +417,24 @@ class MainActivity : ComponentActivity() {
     private fun receiveVideo(intent: Intent): YouTubeVideo? {
         if (intent.action == OPEN_YOUTUBE_VIDEO) return intent.dataString?.let(YouTubeVideo::fromLink)
         if (intent.action != Intent.ACTION_SEND || intent.type != "text/plain") return null
-        val video = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let(YouTubeVideo::fromSharedText)
+        val video = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let(YouTubeVideo::fromSharedText)
+        } catch (_: BadParcelableException) {
+            null
+        }
         if (video == null) Toast.makeText(this, "Share a YouTube video link to FlowTube", Toast.LENGTH_SHORT).show()
         return video
+    }
+
+    private fun openExternalLink(url: String): Boolean {
+        if (inPictureInPicture || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        val link = Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
+        return try {
+            startActivity(link)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
     }
 
     private fun launchSharesheet(text: String, title: String?): Boolean {

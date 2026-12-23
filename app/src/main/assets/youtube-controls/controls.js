@@ -1,17 +1,37 @@
 const youtubeOrigins = new Set(["https://m.youtube.com", "https://www.youtube.com"]);
 const videoId = /^[A-Za-z0-9_-]{11}$/;
 const videoPath = /^\/(?:shorts|live)\/[A-Za-z0-9_-]{11}\/?$/;
+const bridge = "youtubeControls";
+const selectors = {
+    player: "#movie_player",
+    video: "#movie_player video",
+    play: ".ytp-large-play-button",
+    next: '.ytp-next-button, .player-controls-next-button, #navigation-button-down button, button[aria-label="Next video"]',
+    previous: '.ytp-prev-button, .player-controls-previous-button, #navigation-button-up button, button[aria-label="Previous video"]',
+    shorts: "ytm-shorts-container, ytm-shorts, #shorts-container, #shorts-inner-container",
+    suggestions: "ytm-compact-video-renderer a[href], ytm-video-with-context-renderer a[href], #related a[href]",
+};
+
+function findPlayer() {
+    return document.querySelector(selectors.player) ?? document.querySelector("video");
+}
 
 function isVideoPage(url) {
-    return url.pathname === "/watch" || videoPath.test(url.pathname);
+    return (url.pathname === "/watch" && videoId.test(new URLSearchParams(url.search).get("v") ?? "")) ||
+        videoPath.test(url.pathname);
 }
 
 function canMinimize(url) {
     return isVideoPage(url) && !url.pathname.startsWith("/shorts/");
 }
 
-function send(message) {
-    return browser.runtime.sendNativeMessage("youtubeControls", message);
+async function send(message) {
+    try {
+        return await browser.runtime.sendNativeMessage(bridge, { ...message, pageUrl: location.href });
+    } catch {
+        console.warn("FlowTube: the native video bridge did not respond.");
+        return false;
+    }
 }
 
 function minimize(player, request) {
@@ -30,12 +50,12 @@ function minimize(player, request) {
             };
         }
     }
-    send(message).catch(() => {});
+    void send(message);
 }
 
 function scrollShorts(next) {
     if (!location.pathname.startsWith("/shorts/")) return false;
-    const sections = document.querySelectorAll("ytm-shorts-container, ytm-shorts, #shorts-container, #shorts-inner-container");
+    const sections = document.querySelectorAll(selectors.shorts);
     for (const section of sections) {
         const available = next ? section.scrollHeight - section.clientHeight - section.scrollTop : section.scrollTop;
         if (available > section.clientHeight / 2 && section.clientHeight > 0 &&
@@ -48,63 +68,128 @@ function scrollShorts(next) {
 }
 
 function skipVideo(next) {
-    const selector = next
-        ? '.ytp-next-button, .player-controls-next-button, #navigation-button-down button, button[aria-label="Next video"]'
-        : '.ytp-prev-button, .player-controls-previous-button, #navigation-button-up button, button[aria-label="Previous video"]';
-    const control = [...document.querySelectorAll(selector)].find((button) =>
+    const control = Array.from(document.querySelectorAll(next ? selectors.next : selectors.previous)).find((button) =>
         !button.disabled && button.getAttribute("aria-disabled") !== "true" && button.getClientRects().length);
     if (control) {
         control.click();
-        return;
+        return { handled: true };
     }
-    if (scrollShorts(next)) return;
+    if (scrollShorts(next)) return { handled: true };
     if (next) {
         const currentId = new URL(location.href).searchParams.get("v");
-        const suggestions = document.querySelectorAll('ytm-compact-video-renderer a[href], ytm-video-with-context-renderer a[href], #related a[href]');
+        const suggestions = document.querySelectorAll(selectors.suggestions);
         for (const link of suggestions) {
             const url = new URL(link.href);
             const id = url.searchParams.get("v");
             if (youtubeOrigins.has(url.origin) && url.pathname === "/watch" && videoId.test(id ?? "") && id !== currentId) {
-                send({ action: "nextVideo", url: url.href }).catch(() => {});
-                break;
+                return { nextUrl: url.href };
             }
         }
-    } else {
-        send({ action: "previousVideo" }).catch(() => {});
     }
+    return { handled: false };
 }
 
-function playVideo() {
-    const video = document.querySelector("#movie_player video") ?? document.querySelector("video");
-    const resume = () => video?.play().catch(() => {});
-    if (video?.currentSrc || video?.srcObject) {
-        resume();
-        return true;
-    }
-    const play = document.querySelector(".ytp-large-play-button");
-    if (!play?.getClientRects().length) return false;
-    // The initial YouTube click prepares the source. Play it once a frame is available.
-    video?.addEventListener("loadeddata", () => setTimeout(resume, 0), { once: true });
-    play.click();
-    return true;
+let cancelPlay = null;
+
+function playVideo(pageUrl) {
+    cancelPlay?.();
+    return new Promise((resolve) => {
+        let poll;
+        let clicked = false;
+        const finish = (handled) => {
+            if (cancelPlay !== cancel) return;
+            clearTimeout(timeout);
+            clearTimeout(poll);
+            cancelPlay = null;
+            resolve(handled);
+        };
+        const cancel = () => finish(false);
+        const timeout = setTimeout(cancel, 7500);
+        cancelPlay = cancel;
+
+        const tryPlay = () => {
+            if (location.href !== pageUrl) {
+                cancel();
+                return;
+            }
+            const video = document.querySelector(selectors.video) ?? document.querySelector("video");
+            if (video && !video.paused) {
+                finish(true);
+                return;
+            }
+            if (video?.currentSrc || video?.srcObject) {
+                video.play().then(() => finish(true), cancel);
+                return;
+            }
+            const play = document.querySelector(selectors.play);
+            if (!clicked && play?.getClientRects().length) {
+                clicked = true;
+                play.click();
+            }
+            poll = setTimeout(tryPlay, 250);
+        };
+        tryPlay();
+    });
 }
 
-const controlsPort = browser.runtime.connectNative("youtubeControls");
-controlsPort.onMessage.addListener(({ action, request }) => {
-    if (!isVideoPage(location)) return;
+let controlsPort = null;
+let reconnectTimer;
+let connectFailures = 0;
+let activeDocument = true;
+
+async function receiveCommand(port, { action, request }) {
+    if (!Number.isSafeInteger(request) || !isVideoPage(location)) return;
+    const pageUrl = location.href;
+    let result;
     switch (action) {
         case "minimize":
-            minimize(document.querySelector("#movie_player") ?? document.querySelector("video"), request);
-            break;
+            minimize(findPlayer(), request);
+            return;
         case "play":
-            playVideo();
+            result = { handled: await playVideo(pageUrl) };
             break;
         case "next":
         case "previous":
-            skipVideo(action === "next");
+            result = skipVideo(action === "next");
             break;
+        default:
+            return;
     }
-});
+    if (controlsPort === port) {
+        try {
+            port.postMessage({ ...result, request, pageUrl });
+        } catch {
+            console.warn("FlowTube: the playback control port closed.");
+        }
+    }
+}
+
+function scheduleReconnect() {
+    if (!activeDocument || connectFailures >= 3) return;
+    reconnectTimer = setTimeout(connectControls, 250 * (2 ** connectFailures++));
+}
+
+function connectControls() {
+    if (!activeDocument || controlsPort) return;
+    try {
+        const port = browser.runtime.connectNative(bridge);
+        controlsPort = port;
+        port.onMessage.addListener((message) => {
+            connectFailures = 0;
+            void receiveCommand(port, message);
+        });
+        port.onDisconnect.addListener(() => {
+            if (controlsPort !== port) return;
+            controlsPort = null;
+            cancelPlay?.();
+            scheduleReconnect();
+        });
+    } catch {
+        scheduleReconnect();
+    }
+}
+
+connectControls();
 
 // Leave the original document in place before YouTube's SPA handles the click.
 window.addEventListener("click", (event) => {
@@ -118,43 +203,40 @@ window.addEventListener("click", (event) => {
         return;
     }
     const url = new URL(link.href);
-    if (!youtubeOrigins.has(url.origin) || !isVideoPage(url) ||
-        (url.pathname === "/watch" && !videoId.test(url.searchParams.get("v") ?? ""))) {
+    if (!youtubeOrigins.has(url.origin) || !isVideoPage(url)) {
         return;
     }
     event.preventDefault();
     event.stopImmediatePropagation();
-    const openInPage = () => {
-        if (document.visibilityState === "visible") location.assign(url.href);
+    const source = location.href;
+    const deadline = Date.now() + 1500;
+    const useWebNavigation = () => {
+        if (linkFallback !== fallback) return;
+        linkFallback = null;
+        if (activeDocument && location.href === source && document.visibilityState === "visible") location.assign(url.href);
     };
-    send({ action: "openVideo", url: url.href }).then((handled) => {
-        if (!handled) openInPage();
-    }, openInPage);
+    clearTimeout(linkFallback);
+    const fallback = setTimeout(useWebNavigation, 1500);
+    linkFallback = fallback;
+    send({ action: "openVideo", url: url.href, deadline }).then((handled) => {
+        clearTimeout(fallback);
+        if (!handled) useWebNavigation();
+        else if (linkFallback === fallback) linkFallback = null;
+    });
 }, true);
 
-// The user tapped a video link, but YouTube loaded it as a fresh document.
 if (isVideoPage(location)) {
+    const pageUrl = location.href;
     send({ action: "startPlayback" }).then((start) => {
-        if (!start) return;
-        const videoUrl = location.href;
-        const tryPlay = () => {
-            if (location.href !== videoUrl || [...document.querySelectorAll("video")].some((video) => !video.paused)) {
-                return true;
-            }
-            return playVideo();
-        };
-        if (tryPlay()) return;
-        const observer = new MutationObserver(() => {
-            if (tryPlay()) observer.disconnect();
-        });
-        observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
-        setTimeout(() => observer.disconnect(), 8000);
-    }).catch(() => {});
+        if (start && activeDocument && location.href === pageUrl) void playVideo(pageUrl);
+    });
 }
 
 const homeRefreshDistance = 80;
 let drag = null;
 let refreshingHome = false;
+let gestureTimer;
+let linkFallback;
 
 function canRefreshHome(target) {
     if (refreshingHome || location.pathname !== "/" || document.fullscreenElement || window.scrollY > 0) {
@@ -260,6 +342,10 @@ window.addEventListener("touchend", (event) => {
             ], { duration: 650, iterations: Infinity });
             refreshingHome = true;
             drag = null;
+            setTimeout(() => {
+                started.indicator.remove();
+                refreshingHome = false;
+            }, 4000);
             location.reload();
         } else {
             cancelDrag();
@@ -268,11 +354,34 @@ window.addEventListener("touchend", (event) => {
     }
     drag = null;
     if (y >= 64 && y > x * 1.5) {
+        const pageUrl = location.href;
         // Let YouTube finish the touch and release its temporary 2× speed before we hide the player.
-        setTimeout(() => {
-            if (started.player.isConnected) minimize(started.player);
+        clearTimeout(gestureTimer);
+        gestureTimer = setTimeout(() => {
+            if (location.href === pageUrl && started.player.isConnected) minimize(started.player);
         }, 0);
     }
 }, { capture: true, passive: true });
 
 window.addEventListener("touchcancel", cancelDrag, { capture: true, passive: true });
+
+window.addEventListener("pagehide", () => {
+    activeDocument = false;
+    cancelDrag();
+    cancelPlay?.();
+    clearTimeout(reconnectTimer);
+    clearTimeout(gestureTimer);
+    clearTimeout(linkFallback);
+    linkFallback = null;
+    // Leave the refresh timer armed to remove its indicator after a bfcache restore.
+    const port = controlsPort;
+    controlsPort = null;
+    port?.disconnect();
+});
+
+window.addEventListener("pageshow", () => {
+    activeDocument = true;
+    connectFailures = 0;
+    clearTimeout(reconnectTimer);
+    connectControls();
+});

@@ -30,7 +30,8 @@ jobs:
           CHECKSUM
       - name: Build and verify unsigned APKs
         run: |
-          sh ./gradlew --no-build-cache :app:lintRelease :app:assembleRelease
+          node --test app/src/test/js/controls.test.cjs
+          sh ./gradlew --no-build-cache :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease
           mkdir "$RUNNER_TEMP/flowtube-apks"
           cp app/build/outputs/apk/release/*-unsigned.apk "$RUNNER_TEMP/flowtube-apks/"
           sh ./gradlew --no-build-cache :app:clean

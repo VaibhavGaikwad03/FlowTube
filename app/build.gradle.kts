@@ -18,6 +18,7 @@ android {
         targetSdk = 36
         versionCode = 7
         versionName = "0.4.0-preview.2"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     splits {
@@ -51,4 +52,7 @@ dependencies {
     implementation("androidx.core:core-splashscreen:1.2.0")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))
     implementation("androidx.compose.material3:material3")
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test:runner:1.6.1")
 }

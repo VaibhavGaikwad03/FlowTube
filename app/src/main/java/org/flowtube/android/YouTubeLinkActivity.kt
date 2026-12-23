@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
+import androidx.core.net.toUri
 
 internal const val OPEN_YOUTUBE_VIDEO = "org.flowtube.android.OPEN_YOUTUBE_VIDEO"
 private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
@@ -22,7 +23,10 @@ class YouTubeLinkActivity : Activity() {
     }
 
     private fun openWithChooser(uri: Uri) {
-        val openLink = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+        val webUri = youtubeLinkUri(uri.toString()) ?: return
+        val httpsUri = ("https:" + webUri.rawSchemeSpecificPart +
+            (webUri.rawFragment?.let { "#$it" } ?: "")).toUri()
+        val openLink = Intent(Intent.ACTION_VIEW, httpsUri).addCategory(Intent.CATEGORY_BROWSABLE)
         val opensInFlowTube = YouTubeVideo.fromLink(uri.toString()) != null
         val alternatives = externalTargets(openLink)
         val flowTube = Intent(OPEN_YOUTUBE_VIDEO, uri, this, MainActivity::class.java)
@@ -42,15 +46,9 @@ class YouTubeLinkActivity : Activity() {
     }
 
     private fun externalTargets(openLink: Intent): List<Intent> {
-        val uri = openLink.data ?: return emptyList()
-        if (uri.scheme !in setOf("https", "http") || uri.userInfo != null || uri.port != -1 ||
-            uri.host !in setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")) {
-            return emptyList()
-        }
-
         // Find browsers using a generic web link. An approved YouTube link can hide browsers
         // from the normal resolution for that specific URL.
-        val genericWeb = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+        val genericWeb = Intent(Intent.ACTION_VIEW, "https://example.com".toUri())
             .addCategory(Intent.CATEGORY_BROWSABLE)
         val browsers = packageManager.queryIntentActivities(genericWeb, PackageManager.MATCH_DEFAULT_ONLY)
             .map { it.activityInfo.packageName }

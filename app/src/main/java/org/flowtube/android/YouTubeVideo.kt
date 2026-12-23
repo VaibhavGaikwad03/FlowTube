@@ -10,6 +10,10 @@ internal val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
 private val sharedUrlPattern = Regex("""https?://[^\s<>"'“”‘’]+""", RegexOption.IGNORE_CASE)
 private val videoPathPattern = Regex("/(?:shorts|live|embed)/(${videoIdPattern.pattern})")
 private val youtubeHosts = setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
+private val controlsHosts = setOf("m.youtube.com", "www.youtube.com")
+private val authenticationHosts = setOf("accounts.google.com", "consent.google.com", "consent.youtube.com")
+private const val MAX_URL_LENGTH = 8192
+private const val MAX_SHARE_LENGTH = 65536
 private val durationPattern = Regex("""(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?""", RegexOption.IGNORE_CASE)
 private val secondsPattern = Regex("[0-9]+")
 
@@ -22,23 +26,14 @@ internal data class YouTubeVideo(val id: String, val startSeconds: Int?, val sho
         }
 
     companion object {
-        fun fromSharedText(text: CharSequence): YouTubeVideo? = sharedUrlPattern.findAll(text)
+        fun fromSharedText(text: CharSequence): YouTubeVideo? = sharedUrlPattern.findAll(text.take(MAX_SHARE_LENGTH))
             .firstNotNullOfOrNull { match ->
                 val url = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}')
-                parseUrl(url, preserveShorts = false)
+                fromLink(url)
             }
 
-        fun fromLink(url: String): YouTubeVideo? = parseUrl(url, preserveShorts = true)
-
-        private fun parseUrl(url: String, preserveShorts: Boolean): YouTubeVideo? {
-            val uri = try {
-                URI(url)
-            } catch (_: URISyntaxException) {
-                return null
-            }
-            if (uri.scheme?.lowercase() !in setOf("http", "https") ||
-                uri.rawUserInfo != null || uri.port != -1) return null
-
+        fun fromLink(url: String): YouTubeVideo? {
+            val uri = webUri(url, allowHttp = true) ?: return null
             val path = uri.path.orEmpty().removeSuffix("/")
             val id = when (uri.host?.lowercase()) {
                 "youtu.be" -> path.removePrefix("/")
@@ -53,10 +48,39 @@ internal data class YouTubeVideo(val id: String, val startSeconds: Int?, val sho
             val startSeconds = parseTimestamp(uri.rawQuery.parameter("t"))
                 ?: parseTimestamp(uri.rawQuery.parameter("start"))
                 ?: parseTimestamp(uri.rawFragment.parameter("t"))
-            return YouTubeVideo(id, startSeconds, shorts = preserveShorts && path.startsWith("/shorts/"))
+            return YouTubeVideo(id, startSeconds, shorts = path.startsWith("/shorts/"))
         }
     }
 }
+
+internal fun webUri(url: String?, allowHttp: Boolean = false): URI? {
+    if (url.isNullOrEmpty() || url.length > MAX_URL_LENGTH) return null
+    val uri = try {
+        URI(url)
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "https" && !(allowHttp && scheme == "http")) return null
+    val host = uri.host ?: return null
+    return uri.takeIf { it.rawAuthority.equals(host, ignoreCase = true) }
+}
+
+internal fun youtubeLinkUri(url: String): URI? = webUri(url, allowHttp = true)?.takeIf {
+    it.host.lowercase() in youtubeHosts || it.host.equals("youtu.be", ignoreCase = true)
+}
+
+internal fun controlsUri(url: String?): URI? = webUri(url)?.takeIf { it.host.lowercase() in controlsHosts }
+
+internal fun authenticationHost(url: String?): String? = webUri(url)?.host?.lowercase()
+    ?.takeIf { it in authenticationHosts }
+
+internal fun embeddedWebUri(url: String?): URI? = webUri(url)?.takeIf {
+    it.host.lowercase() in youtubeHosts || it.host.lowercase() in authenticationHosts
+}
+
+internal fun positionSeconds(duration: Double, position: Double): Int? =
+    position.takeIf { duration.isFinite() && it > 0 && it < duration && it <= Int.MAX_VALUE }?.toInt()
 
 private fun String?.parameter(name: String): String? = this?.split('&')
     ?.firstOrNull { it.startsWith("$name=") }
